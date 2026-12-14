@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mkdir -p target
+nsh_bin=${NSH_BIN:-nsh}
+export WX_ENGINE_TEST_PORT=$((49152 + RANDOM % 16384))
+test_home=$(mktemp -d "$PWD/target/nsh-home.XXXXXXXX")
+data="$test_home/Library/Application Support/com.to2false.channelsdownloader"
+mkdir -p "$data" "$test_home/Downloads"
+cat > "$data/config.yaml" <<YAML
+api:
+  hostname: 127.0.0.1
+  port: $WX_ENGINE_TEST_PORT
+proxy:
+  enabled: false
+  system: false
+  skipInstallRootCert: true
+download:
+  dir: "$test_home/Downloads"
+  playDoneAudio: false
+update:
+  sources: []
+YAML
+
+# Keep this scenario out of automatic NSH discovery in the user's regular home.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export HOME="$test_home"
+echo "$test_home" > target/transfer-home.txt
+sed "s/TEST_PORT/$WX_ENGINE_TEST_PORT/g" tests/local-transfer.ts > target/LocalTransfer.test.ts
+"$nsh_bin" test target/LocalTransfer.test.ts --junit target/transfer.xml
+test -s "$data/engines/state.json"
+grep -q '"auto_disabled":true' "$data/engines/state.json"
+test -x "$data"/engines/v*/wx_video_download
+grep -q server_statuses "$test_home/Downloads/status_.json"
+grep -q 'Downloader has been shut down' "$data/engine.log"

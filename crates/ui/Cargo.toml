@@ -1,0 +1,10 @@
+[package]
+name = "channels-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+channels-core.workspace = true
+nsh-core.workspace = true
+tokio.workspace = true

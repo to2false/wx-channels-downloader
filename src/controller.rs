@@ -1,0 +1,276 @@
+use channels_core::{Command, DownloadEngine, PAGE_SIZE, ProxyState, Query, Snapshot, StartMode};
+use engine_go::{
+    Error, GoEngine,
+    updates::{self, Prepared, Release, Store},
+};
+use std::time::Duration;
+
+enum Update {
+    Checked(Release),
+    Prepared(Prepared),
+}
+
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::Instant,
+};
+
+fn record(state: &mut Snapshot, text: String) {
+    state.events.insert(0, text);
+    state.events.truncate(100);
+}
+
+async fn refresh(engine: &mut GoEngine, state: &mut Snapshot) {
+    if let Err(err) = engine.check_guard() {
+        record(state, err.to_string());
+        state.notice = Some(err.to_string());
+    }
+    let proxy = engine.proxy_state();
+    if state.proxy != proxy {
+        record(
+            state,
+            match &proxy {
+                ProxyState::Active { service, port } => {
+                    format!("已接管 {service} 的系统代理 · 127.0.0.1:{port}")
+                }
+                ProxyState::Inactive => "已结束系统代理接管".into(),
+                ProxyState::Pending => "代理恢复未完成，请在服务管理中重试".into(),
+            },
+        );
+        state.proxy = proxy;
+    }
+    let previous = state.service.take();
+    let was_owned = state.owned;
+    state.owned = engine.owned();
+    match engine.status().await {
+        Ok(service) => {
+            if previous.as_ref() != Some(&service) {
+                record(
+                    state,
+                    format!(
+                        "已连接引擎 {}，代理端口{}",
+                        service.version,
+                        if service.proxy {
+                            "正在监听"
+                        } else {
+                            "未监听"
+                        }
+                    ),
+                );
+            }
+            state.service = Some(service);
+            match engine.tasks(state.query).await {
+                Ok(page) => state.page = page,
+                Err(err) => {
+                    state.page = Default::default();
+                    state.notice = Some(format!("加载任务失败：{err}"));
+                }
+            }
+        }
+        Err(err) => {
+            state.page = Default::default();
+            if previous.is_some() || state.events.is_empty() {
+                record(state, format!("未连接引擎 · {err}"));
+            }
+            if was_owned && !state.owned && state.notice.is_none() {
+                state.notice = Some("引擎已退出，请检查启动日志".into());
+            }
+        }
+    }
+}
+
+pub async fn run(
+    mut store: Store,
+    mut engine: GoEngine,
+    recovery: std::io::Result<bool>,
+    mut input: mpsc::UnboundedReceiver<Command>,
+    output: watch::Sender<Snapshot>,
+) {
+    let mut state = Snapshot {
+        engine: store.info(),
+        ..Snapshot::default()
+    };
+    match recovery {
+        Ok(true) => record(&mut state, "已处理上次退出时遗留的代理设置".into()),
+        Ok(false) => {}
+        Err(err) => {
+            state.notice = Some(err.to_string());
+            record(&mut state, err.to_string());
+        }
+    }
+    state.proxy = engine.proxy_state();
+    let mut jobs = JoinSet::<Result<Update, Error>>::new();
+    let mut check_timer = tokio::time::interval(Duration::from_secs(900));
+    let mut last_attempt = None;
+    output.send_replace(state.clone());
+    let mut next = Instant::now();
+    let mut last = next;
+    loop {
+        let command = tokio::select! {
+            biased;
+            cmd = input.recv() => cmd.unwrap_or(Command::Quit),
+            _ = check_timer.tick() => {
+                if !jobs.is_empty() || !store.check_due()
+                    || last_attempt.is_some_and(|at: Instant| at.elapsed() < Duration::from_secs(86400)) {
+                    continue;
+                }
+                Command::CheckUpdate
+            }
+            Some(finished) = jobs.join_next() => {
+                let result = match finished {
+                    Ok(Ok(Update::Checked(release))) => {
+                        store.checked(release).map(|_| "已检查 GitHub 正式版本")
+                    }
+                    Ok(Ok(Update::Prepared(package))) => {
+                        state.updating = Some("正在切换引擎…");
+                        state.busy = true;
+                        output.send_replace(state.clone());
+                        store.activate(&mut engine, package).await.map(|_| "引擎安装成功")
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(Error::Rejected(format!("引擎管理任务中断：{e}"))),
+                };
+                state.engine = store.info();
+                let message = result.map(str::to_owned).unwrap_or_else(|e| e.to_string());
+                record(&mut state, message.clone());
+                state.update_message = Some(message);
+                state.updating = None;
+                Command::Refresh
+            }
+            _ = tokio::time::sleep_until(next) => Command::Refresh,
+            _ = engine.changed(), if state.service.is_some() => {
+                // Coalesce bursts of progress events to at most two list reads per second.
+                next = next.min(last + Duration::from_millis(500));
+                continue;
+            }
+        };
+        if !matches!(
+            command,
+            Command::Refresh | Command::CheckUpdate | Command::Install(_) | Command::Import(_)
+        ) {
+            state.notice = None;
+            state.busy = true;
+            output.send_replace(state.clone());
+        }
+        let result = match command {
+            Command::Refresh => Ok(()),
+            Command::CheckUpdate | Command::Install(_) | Command::Import(_) if !jobs.is_empty() => {
+                continue;
+            }
+            Command::CheckUpdate => {
+                last_attempt = Some(Instant::now());
+                jobs.spawn(async { updates::latest().await.map(Update::Checked) });
+                state.updating = Some("正在检查更新…");
+                output.send_replace(state.clone());
+                continue;
+            }
+            Command::Install(tag) => {
+                let source = store.clone();
+                jobs.spawn(async move { source.download(&tag).await.map(Update::Prepared) });
+                state.updating = Some("正在下载并校验安装包…");
+                output.send_replace(state.clone());
+                continue;
+            }
+            Command::Import(path) => {
+                let source = store.clone();
+                jobs.spawn_blocking(move || source.import(&path).map(Update::Prepared));
+                state.updating = Some("正在校验本地文件…");
+                output.send_replace(state.clone());
+                continue;
+            }
+            Command::SetAutomatic(on) => store.set_automatic(on).map(|_| {
+                state.engine = store.info();
+                if on {
+                    check_timer.reset_immediately();
+                }
+            }),
+            Command::Rollback => {
+                state.update_message = None;
+                let result = store.rollback(&mut engine).await;
+                state.engine = store.info();
+                result.map(|_| record(&mut state, "已切换到上一版本".into()))
+            }
+            Command::Start(_) if state.engine.installed.is_none() => {
+                Err(Error::Rejected("请先下载或导入引擎".into()))
+            }
+            Command::Query(query) => {
+                state.query = query;
+                Ok(())
+            }
+            Command::Start(mode) => match engine.start(mode).await {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    record(&mut state, "已启动本地引擎".into());
+                    if mode == StartMode::Configured {
+                        engine.enable_proxy().await
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            Command::EnableProxy => engine.enable_proxy().await,
+            Command::RestoreNetwork => engine.restore_network().map(|changed| {
+                record(
+                    &mut state,
+                    if changed {
+                        "已恢复本应用管理的代理设置"
+                    } else {
+                        "没有需要恢复的代理设置"
+                    }
+                    .into(),
+                );
+            }),
+            Command::Stop | Command::Quit => {
+                let quitting = matches!(command, Command::Quit);
+                let stopped = if engine.owned() {
+                    engine.stop().await.map(|_| {
+                        state.owned = false;
+                        record(&mut state, "本地引擎已停止".into());
+                    })
+                } else if matches!(engine.proxy_state(), ProxyState::Active { .. }) {
+                    engine.restore_network().map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if quitting && stopped.is_ok() {
+                    state.quit = true;
+                    output.send_replace(state);
+                    return;
+                }
+                stopped
+            }
+            Command::Create(url) => engine.create(&url).await.map(|_| {
+                state.created += 1;
+                state.query = Query::default();
+                record(&mut state, "已添加直链任务，等待开始".into());
+            }),
+            Command::Apply(id, action) => engine.apply(id, action).await.map(|_| {
+                record(&mut state, format!("已提交任务 #{id} 的操作"));
+            }),
+        };
+        if let Err(err) = result {
+            record(&mut state, err.to_string());
+            state.notice = Some(err.to_string());
+            if input.is_closed() {
+                break;
+            }
+        }
+        refresh(&mut engine, &mut state).await;
+        if state.query.page > 1 && state.page.tasks.is_empty() {
+            state.query.page = state.page.total.div_ceil(PAGE_SIZE).max(1);
+            refresh(&mut engine, &mut state).await;
+        }
+        state.busy = false;
+        last = Instant::now();
+        next = last + Duration::from_secs(if state.service.is_some() { 5 } else { 3 });
+        output.send_if_modified(|old| {
+            if *old == state {
+                false
+            } else {
+                *old = state.clone();
+                true
+            }
+        });
+    }
+}

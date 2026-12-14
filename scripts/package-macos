@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]]; then
+    echo "此打包入口需要 Apple Silicon Mac" >&2
+    exit 1
+fi
+
+export DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+cargo build --release --locked --bin channels-downloader
+app=target/dist/视频号下载器.app
+contents="$app/Contents"
+mkdir -p "$contents/MacOS" "$contents/Resources"
+install -m 755 target/release/channels-downloader "$contents/MacOS/channels-downloader"
+install -m 644 assets/AppIcon.icns "$contents/Resources/"
+cat > "$contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$(plutil -extract id raw nsh.json)</string>
+<key>CFBundleName</key><string>$(plutil -extract name raw nsh.json)</string>
+<key>CFBundleShortVersionString</key><string>$(plutil -extract version raw nsh.json)</string>
+<key>CFBundleVersion</key><string>$(plutil -extract build raw nsh.json)</string>
+<key>CFBundleExecutable</key><string>channels-downloader</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint "$contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+archive=target/dist/视频号下载器-macOS-arm64.zip
+ditto -c -k --keepParent --norsrc "$app" "$archive"
+unzip -tq "$archive"
+echo "已生成 $app 和 $archive"

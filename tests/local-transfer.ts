@@ -1,0 +1,30 @@
+import { open, test } from "nsh/test";
+
+test("通过界面在线安装引擎、启动无代理服务并完成本地文件下载", async () => {
+  const app = await open("..", { platform: "macos", width: 980, height: 650 });
+  await app.press("管理下载服务");
+  await app.waitFor("下载并安装", { timeout: 25000 });
+  await app.press("下载并安装");
+  await app.waitFor("引擎安装成功", { timeout: 195000 });
+  await app.press("重新安装");
+  await app.waitFor("取消");
+  await app.press("取消");
+  await app.press("已开启");
+  await app.waitFor("已关闭");
+  await app.waitFor("仅启动下载服务");
+  await app.press("仅启动下载服务");
+  await app.waitFor("停止本地引擎", { timeout: 10000 });
+  await app.waitFor("本地引擎运行中");
+  await app.press("全部任务");
+  await app.waitFor("暂无任务");
+  await app.press("＋ 新建任务");
+  await app.type("download-url", "http://127.0.0.1:TEST_PORT/api/status");
+  await app.press("加入队列");
+  await app.waitFor("开始");
+  await app.press("开始");
+  await app.waitFor("显示文件", { timeout: 10000 });
+  await app.press("已完成");
+  await app.waitFor("status");
+  await app.quitRequest();
+  await app.waitUntil(() => app.quit(), { timeout: 10000 });
+}, 250000);
