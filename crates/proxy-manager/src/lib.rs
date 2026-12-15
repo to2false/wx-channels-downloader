@@ -1,5 +1,7 @@
 mod forward;
+mod https;
 pub use forward::{Activity, Forwarder};
+pub use https::HttpsProxy;
 mod guard;
 mod macos;
 pub use guard::{Guard, run_guard, supervise};

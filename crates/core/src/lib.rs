@@ -99,6 +99,22 @@ pub enum ProxyState {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum CertificateStatus {
+    Checking,
+    Verified,
+    NotVerified,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpsEndpoint {
+    pub port: u16,
+    pub certificate: PathBuf,
+    pub fingerprint: String,
+    pub status: CertificateStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Video {
     pub id: String,
     pub title: String,
@@ -136,6 +152,9 @@ pub enum Command {
     Discover,
     DownloadVideos(Vec<String>),
     EnableProxy,
+    StartHttps,
+    CheckHttps,
+    StopHttps,
     RestoreNetwork,
     Query(Query),
     Create(String),
@@ -159,6 +178,7 @@ pub struct Snapshot {
     pub scanning: bool,
     pub discovery_result: Option<String>,
     pub proxy: ProxyState,
+    pub https: Option<HttpsEndpoint>,
     pub query: Query,
     pub page: Page,
     pub busy: bool,

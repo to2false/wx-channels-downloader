@@ -21,6 +21,21 @@ test("下载列表和服务管理可以切换，打开服务页面不会启动�
   expect(app.texts()).toContain("系统代理");
   expect(app.texts()).toContain("未接管");
   expect(app.texts()).toContain("开启微信模式");
+  await app.press("启动 HTTPS 代理");
+  await app.waitFor("停止 HTTPS 代理");
+  expect(app.texts().some(text => text.startsWith("https://127.0.0.1:"))).toBe(true);
+  await app.waitFor("macOS 验证未通过", { timeout: 6000 });
+  expect(app.texts()).toContain("复制证书路径");
+  expect(app.texts().some(text => /^SHA-256  [0-9A-F]{16}( [0-9A-F]{16}){3}$/.test(text))).toBe(true);
+  await app.press("重新检测");
+  await app.waitFor("macOS 验证未通过", { timeout: 6000 });
+  await app.press("配置说明");
+  await app.waitFor("仅为使用方配置代理证书");
+  expect(app.texts()).toContain("未接管");
+  await app.press("停止 HTTPS 代理");
+  await app.waitFor("启动 HTTPS 代理");
+  expect(app.texts()).not.toContain("复制证书路径");
+  expect(app.texts()).not.toContain("仅为使用方配置代理证书");
   await app.press("运行日志");
   expect(app.texts()).toContain("本次会话");
   await app.press("全部任务");
@@ -30,6 +45,9 @@ test("下载列表和服务管理可以切换，打开服务页面不会启动�
 test("关闭窗口后驻留，重新打开后可以退出", async () => {
   const app = await open(".", { platform: "macos", width: 780, height: 520 });
   const main = app.window("main");
+  await app.press("服务管理");
+  await app.press("启动 HTTPS 代理");
+  await app.waitFor("停止 HTTPS 代理");
   await main.pressClose();
   expect(main.state()?.visible).toBe(false);
   expect(app.quit()).toBe(false);

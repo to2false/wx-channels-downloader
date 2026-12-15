@@ -12,7 +12,7 @@ use hyper_util::{
 };
 use std::{convert::Infallible, io, net::Ipv4Addr, time::Duration};
 use tokio::{
-    io::{AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinSet,
@@ -34,6 +34,13 @@ pub struct Forwarder {
 
 impl Forwarder {
     pub async fn bind(port: u16) -> io::Result<Self> {
+        Self::listen(port, None).await
+    }
+
+    pub(super) async fn listen(
+        port: u16,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) -> io::Result<Self> {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let port = socket.local_addr()?.port();
         let (signal, activity) = mpsc::channel(128);
@@ -52,7 +59,16 @@ impl Forwarder {
                     Some(_) = connections.join_next() => {},
                     accepted = socket.accept() => match accepted {
                         Ok((stream, _)) if connections.len() < 512 => {
-                            connections.spawn(forward(stream, client.clone(), signal.clone(), port));
+                            let client = client.clone();
+                            if let Some(acceptor) = tls.clone() {
+                                connections.spawn(async move {
+                                    if let Ok(Ok(secure)) = timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                                        forward(secure, client, None, port).await;
+                                    }
+                                });
+                            } else {
+                                connections.spawn(forward(stream, client, Some(signal.clone()), port));
+                            }
                         }
                         Ok(_) => {},
                         Err(error) => break Err(error),
@@ -96,9 +112,9 @@ fn empty(status: StatusCode) -> Response<Body> {
 }
 
 async fn forward(
-    stream: TcpStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     client: Client<HttpConnector, Incoming>,
-    signal: mpsc::Sender<Activity>,
+    signal: Option<mpsc::Sender<Activity>>,
     port: u16,
 ) {
     let (tx, mut rx) = mpsc::channel(1);
@@ -128,10 +144,14 @@ async fn forward(
 async fn relay(
     mut request: Request<Incoming>,
     client: Client<HttpConnector, Incoming>,
-    signal: mpsc::Sender<Activity>,
+    signal: Option<mpsc::Sender<Activity>>,
     tunnel: mpsc::Sender<TcpStream>,
     own_port: u16,
 ) -> Response<Body> {
+    // The independent TLS listener only supports opaque CONNECT tunnels.
+    if signal.is_none() && request.method() != Method::CONNECT {
+        return empty(StatusCode::METHOD_NOT_ALLOWED);
+    }
     let uri = request.uri();
     let Some(authority) = uri.authority() else {
         return empty(StatusCode::BAD_REQUEST);
@@ -148,7 +168,7 @@ async fn relay(
     {
         return empty(StatusCode::BAD_REQUEST);
     }
-    let related = channels_host(host);
+    let related = signal.is_some() && channels_host(host);
     if request.method() == Method::CONNECT {
         if authority.port_u16().is_none() || uri.scheme().is_some() {
             return empty(StatusCode::BAD_REQUEST);
@@ -161,11 +181,14 @@ async fn relay(
         if tunnel.try_send(stream).is_err() {
             return empty(StatusCode::BAD_GATEWAY);
         }
-        if related {
+        if related && let Some(signal) = signal {
             let _ = signal.try_send(Activity::Tunnel);
         }
         return empty(StatusCode::OK);
     }
+    let Some(signal) = signal else {
+        return empty(StatusCode::METHOD_NOT_ALLOWED);
+    };
     if uri.scheme_str() != Some("http") {
         return empty(StatusCode::BAD_REQUEST);
     }

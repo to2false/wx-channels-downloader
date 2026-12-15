@@ -2,8 +2,10 @@ use crate::{
     discovery::{Catalog, Receiver, Service},
     downloads::Queue,
 };
-use channels_core::{Command, PAGE_SIZE, ProxyState, Query, Snapshot, Source};
-use proxy_manager::{Activity, Forwarder, Guard, Mac};
+use channels_core::{
+    CertificateStatus, Command, HttpsEndpoint, PAGE_SIZE, ProxyState, Query, Snapshot, Source,
+};
+use proxy_manager::{Activity, Forwarder, Guard, HttpsProxy, Mac};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -111,6 +113,8 @@ pub async fn run(
     let mut state = Snapshot::default();
     state.discovery.port = port;
     let mut session: Option<Session> = None;
+    let mut https: Option<HttpsProxy> = None;
+    let mut checks = JoinSet::<io::Result<bool>>::new();
     match proxy_manager::recover(&Mac, &dir) {
         Ok(true) => record(&mut state, "已恢复上次退出时遗留的代理设置"),
         Err(e) => {
@@ -145,6 +149,21 @@ pub async fn run(
         publish(&mut state, &queue, &output);
         let command = tokio::select! {
             cmd = input.recv() => cmd.unwrap_or(Command::Quit),
+            Some(result) = checks.join_next() => {
+                if let Some(endpoint) = &mut state.https {
+                    endpoint.status = match result {
+                        Ok(Ok(true)) => CertificateStatus::Verified,
+                        Ok(Ok(false)) => CertificateStatus::NotVerified,
+                        Ok(Err(error)) => CertificateStatus::Unavailable(error.to_string()),
+                        Err(_) => CertificateStatus::Unavailable("系统检测中断".into()),
+                    };
+                }
+                continue;
+            }
+            message = async { https.as_mut().unwrap().wait_closed().await }, if https.is_some() => {
+                record(&mut state, message);
+                Command::StopHttps
+            }
             _ = progress.tick(), if queue.as_ref().is_ok_and(Queue::running) => {
                 if let Ok(q) = &mut queue && let Err(e) = q.tick() {
                     report(&mut state, e.to_string());
@@ -338,6 +357,50 @@ pub async fn run(
                     Ok(())
                 }
             }
+            Command::StartHttps => {
+                if https.is_some() {
+                    continue;
+                }
+                match HttpsProxy::start(&dir).await {
+                    Ok(active) => {
+                        state.https = Some(HttpsEndpoint {
+                            port: active.port(),
+                            certificate: active.certificate().to_owned(),
+                            fingerprint: active.fingerprint(),
+                            status: CertificateStatus::Checking,
+                        });
+                        let check = active.certificate_check();
+                        checks.spawn_blocking(move || check.verify());
+                        https = Some(active);
+                        record(
+                            &mut state,
+                            "本机 HTTPS 代理已启动，仅接受加密的 CONNECT 隧道",
+                        );
+                        Ok(())
+                    }
+                    Err(error) => Err(format!("本机 HTTPS 代理启动失败，{error}")),
+                }
+            }
+            Command::CheckHttps => {
+                if checks.is_empty()
+                    && let (Some(active), Some(endpoint)) = (&https, &mut state.https)
+                {
+                    endpoint.status = CertificateStatus::Checking;
+                    let check = active.certificate_check();
+                    checks.spawn_blocking(move || check.verify());
+                }
+                Ok(())
+            }
+            Command::StopHttps => {
+                let Some(active) = https.take() else { continue };
+                checks.detach_all();
+                state.https = None;
+                record(&mut state, "已停止本机 HTTPS 代理");
+                active
+                    .stop()
+                    .await
+                    .map_err(|e| format!("临时证书清理失败，{e}"))
+            }
             Command::EnableProxy => {
                 if session.is_some()
                     || state.scanning
@@ -413,6 +476,13 @@ pub async fn run(
                     requests.shutdown().await;
                     if let Some(listener) = receiver.take() {
                         listener.stop().await
+                    }
+                    if let Some(active) = https.take() {
+                        checks.detach_all();
+                        state.https = None;
+                        if let Err(error) = active.stop().await {
+                            report(&mut state, format!("临时证书清理失败，{error}"));
+                        }
                     }
                     state.quit = true;
                     output.send_replace(state);

@@ -2,7 +2,9 @@ mod art;
 mod discovery;
 mod tasks;
 
-use channels_core::{ClearFinished, Command, Filter, ProxyState, Query, Snapshot, Source};
+use channels_core::{
+    CertificateStatus, ClearFinished, Command, Filter, ProxyState, Query, Snapshot, Source,
+};
 use nsh_core::{
     element::{ImageSrc, desktop as desk},
     prelude::*,
@@ -34,6 +36,7 @@ struct Ui {
     screen: Signal<Screen>,
     dir: Stored<PathBuf>,
     adding: Signal<bool>,
+    https_help: Signal<bool>,
     clearing: Signal<Option<ClearFinished>>,
     selected: Signal<Vec<String>>,
     draft: Signal<String>,
@@ -132,6 +135,7 @@ pub fn window(
         screen: signal(Screen::Tasks(Filter::All)),
         dir: stored(dir),
         adding: signal(false),
+        https_help: signal(false),
         clearing: signal(None),
         selected: signal(Vec::new()),
         draft: signal(String::new()),
@@ -159,6 +163,9 @@ pub fn window(
                             .any(|v| v.id == *id && v.available && !v.submitted)
                     })
                 });
+            }
+            if next.https.is_none() {
+                ui.https_help.set(false);
             }
             ui.state.set(next);
         }
@@ -451,6 +458,121 @@ fn proxy_panel(ui: Ui) -> View {
     card
 }
 
+fn https_panel(ui: Ui) -> View {
+    let endpoint = ui.state.with(|s| s.https.clone());
+    let mut row = view().flex_row().items_center().justify_between().child(
+        text("本机 HTTPS 代理")
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(16.)),
+    );
+    row = match &endpoint {
+        Some(_) => row.child(button("停止 HTTPS 代理", false, move || {
+            ui.dispatch(Command::StopHttps)
+        })),
+        None => row.child(button("启动 HTTPS 代理", false, move || {
+            ui.dispatch(Command::StartHttps)
+        })),
+    };
+    let mut card = view()
+        .gap_2()
+        .p_4()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(LINE)
+        .child(row)
+        .child(
+            text("仅供手动配置的客户端使用。独立于微信模式，不修改系统代理或钥匙串。")
+                .text_size(px(13.))
+                .text_color(MUTED),
+        );
+    if let Some(endpoint) = endpoint {
+        let address = format!("https://127.0.0.1:{}", endpoint.port);
+        let path = endpoint.certificate.display().to_string();
+        let (label, color) = match &endpoint.status {
+            CertificateStatus::Checking => ("正在检测系统信任…", MUTED),
+            CertificateStatus::Verified => ("macOS 验证通过", GREEN),
+            CertificateStatus::NotVerified => ("macOS 验证未通过", MUTED),
+            CertificateStatus::Unavailable(_) => ("无法检测证书", ACCENT),
+        };
+        let mut status = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(text(label).text_size(px(13.)).text_color(color))
+            .child(view().flex_1());
+        if endpoint.status != CertificateStatus::Checking {
+            status = status.child(button("重新检测", false, move || {
+                ui.state.update(|s| {
+                    if let Some(active) = &mut s.https {
+                        active.status = CertificateStatus::Checking;
+                    }
+                });
+                ui.dispatch(Command::CheckHttps)
+            }));
+        }
+        if let CertificateStatus::Unavailable(error) = endpoint.status {
+            return card.child(status).child(
+                text(format!("{error}。请先重启本机 HTTPS 代理。"))
+                    .text_size(px(13.))
+                    .text_color(ACCENT),
+            );
+        }
+        let show = ui.https_help.get();
+        card = card.child(status.child(button(
+            if show { "收起说明" } else { "配置说明" },
+            false,
+            move || ui.https_help.set(!show),
+        )));
+        let copy = move |value: String| {
+            spawn(async move {
+                if set_clipboard_text(value).await == ClipboardWrite::Failed {
+                    ui.alert.set("写入剪贴板失败".into());
+                }
+            });
+        };
+        let mut actions = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(text(address.clone()).text_size(px(14.)).text_color(GREEN))
+            .child(view().flex_1())
+            .child(button("复制地址", false, move || copy(address.clone())));
+        if endpoint.status != CertificateStatus::Checking {
+            actions = actions.child(button("复制证书路径", false, move || {
+                copy(path.clone())
+            }));
+        }
+        let digest = &endpoint.fingerprint;
+        card = card
+            .child(actions)
+            .child(
+                text("本机服务证书  ·  127.0.0.1 / localhost  ·  每次启动重新生成，24 小时有效")
+                    .text_size(px(13.))
+                    .text_color(MUTED),
+            )
+            .child(
+                text(format!(
+                    "SHA-256  {} {} {} {}",
+                    &digest[..16],
+                    &digest[16..32],
+                    &digest[32..48],
+                    &digest[48..]
+                ))
+                .text_size(px(12.))
+                .text_color(MUTED),
+            );
+        if show {
+            card = card.child(view().p_3().gap_2().rounded(px(8.)).bg(SIDE)
+                .child(text("仅为使用方配置代理证书").font_weight(FontWeight::MEDIUM).text_size(px(14.)))
+                .child(text("1. 将上方地址填入使用方应用的 HTTPS 代理设置。").text_size(px(13.)))
+                .child(text("2. 在该应用的代理证书选项中选择本次 PEM，核对 SHA-256 指纹后再确认。").text_size(px(13.)))
+                .child(text("3. 保持目标网站的证书校验开启。代理重启后请更新地址和证书。").text_size(px(13.)))
+                .child(text("系统验证只反映 macOS 对本机证书的判断。应用单独信任后，这里仍可能显示未通过。无需修改系统信任。").text_color(MUTED).text_size(px(13.))));
+        }
+    }
+    card
+}
+
 fn service(ui: Ui) -> View {
     view()
         .flex_1()
@@ -467,6 +589,7 @@ fn service(ui: Ui) -> View {
                         .child(text(move||ui.state.with(|s|format!("本机接收地址    http://127.0.0.1:{}/api/browse_history/create",s.discovery.port))).text_size(px(12.)).text_color(MUTED)))
                     .child(dynamic(move || proxy_panel(ui)))
                     .child(view().flex_row().child(button("查看已发现视频",false,move||ui.go(Screen::Discovery))))
+                    .child(dynamic(move || https_panel(ui)))
                     .child(
                         text("本地数据目录")
                             .font_weight(FontWeight::MEDIUM)
