@@ -231,10 +231,7 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
         Filter::Finished => "已完成的任务",
         Filter::Failed => "失败与取消的任务",
     };
-    let online = move || {
-        ui.state
-            .with(|s| s.backend == Backend::Native || s.service.is_some())
-    };
+    let online = move || ui.state.with(|s| s.ready);
     view()
         .flex_1()
         .gap_3()
@@ -275,7 +272,6 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                     buttons
                 })),
         )
-        .child(dynamic(move || backend_selector(ui)))
         .child(when(
             move || ui.clearing.get().is_some() && online(),
             move || dynamic(move || clear_confirmation(ui)),
@@ -299,7 +295,7 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                             if online() {
                                 "暂无任务"
                             } else {
-                                "尚未连接下载引擎"
+                                "任务记录不可用"
                             }
                             .to_owned()
                         })
@@ -308,10 +304,8 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                     )
                     .child(
                         text(move || {
-                            if !online() && ui.state.with(|s| s.engine.installed.is_none()) {
-                                "首次使用请在服务管理中下载或导入引擎。"
-                            } else if !online() {
-                                "启动本地引擎，或连接已在运行的下载服务。"
+                            if !online() {
+                                "请检查本地数据目录的 downloads.json 后重新打开应用。"
                             } else if filter == Filter::All {
                                 "前往「已发现视频」选择下载，或新建直链任务。"
                             } else {

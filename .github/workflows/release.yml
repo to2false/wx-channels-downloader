@@ -42,8 +42,6 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test engine and proxy recovery
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: ./scripts/test-engine
 
       - name: Package and verify ZIP
@@ -88,4 +86,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "视频号下载器 $GITHUB_REF_NAME" --generate-notes \
-            --notes "适用于 Apple Silicon Mac，需 macOS 14 或更高版本。应用使用临时签名，未经过 Apple 公证。首次使用请在服务管理中下载或导入引擎。"
+            --notes "适用于 Apple Silicon Mac，需 macOS 14 或更高版本。应用使用临时签名，未经过 Apple 公证。内置下载引擎。微信模式可在服务管理中按需开启。"

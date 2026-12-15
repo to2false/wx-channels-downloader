@@ -1,5 +1,5 @@
 use super::*;
-use channels_core::{CacheAccess, CachePhase};
+use channels_core::CacheAccess;
 
 fn reset_command(macos_major: u16) -> &'static str {
     // macOS 27 checks the individual WeChat container under a separate TCC service.
@@ -22,32 +22,6 @@ fn reset_matches_macos_app_data_service_and_only_targets_this_app() {
     );
 }
 
-fn start_label(access: CacheAccess) -> Option<&'static str> {
-    match access {
-        CacheAccess::Unchecked | CacheAccess::Checking => None,
-        CacheAccess::Readable => Some("同意并启动微信模式"),
-        _ => Some("仍然启动微信模式"),
-    }
-}
-
-pub(super) fn guidance(state: &Snapshot) -> Option<&'static str> {
-    match state.cache_phase? {
-        CachePhase::Waiting => {
-            Some("请切换到微信并按 ⌘Q 完全退出。引擎会自动处理缓存，完成后再打开微信。")
-        }
-        CachePhase::Complete => Some("引擎已处理微信缓存，可以重新打开微信。"),
-        CachePhase::Denied if state.cache_access == CacheAccess::Readable => {
-            Some("目录可读，但引擎上次访问被拒绝。请等下载结束后停止本地引擎，再启动微信模式。")
-        }
-        CachePhase::Denied => Some("引擎无法访问微信缓存，请在服务管理中检查权限。"),
-        CachePhase::Failed => Some("引擎未能处理微信缓存，请查看引擎日志。"),
-        CachePhase::NoReport if state.cache_access == CacheAccess::Denied => {
-            Some("微信缓存访问被拒绝，部分视频可能无法识别。")
-        }
-        CachePhase::NoReport => None,
-    }
-}
-
 pub(super) fn panel(ui: Ui, state: &Snapshot) -> View {
     let access = state.cache_access;
     let (status, color, hint) = match access {
@@ -64,12 +38,12 @@ pub(super) fn panel(ui: Ui, state: &Snapshot) -> View {
         CacheAccess::Readable => (
             "微信缓存 · 目录可读",
             GREEN,
-            "建议先完全退出微信，再启动微信模式。",
+            "也可以在「已发现视频」中手动读取本地记录，无需启用代理。",
         ),
         CacheAccess::Missing => (
             "微信缓存 · 未找到目录",
             ACCENT,
-            "请登录 Mac 微信并播放一条视频号视频，完全退出微信后重新检测。",
+            "请登录 Mac 微信并播放一条视频号视频，再重新检测。",
         ),
         CacheAccess::Denied => (
             "微信缓存 · 访问被拒绝",
@@ -103,30 +77,15 @@ pub(super) fn panel(ui: Ui, state: &Snapshot) -> View {
             },
         ));
     }
-    if state.cache_phase.is_none()
-        && let Some(label) = start_label(access)
-    {
-        row = row
-            .child(view().flex_1())
-            .child(button(label, true, move || {
-                ui.dispatch(Command::Start(StartMode::Configured))
-            }));
-    }
-    let mut panel = view().gap_2().child(row);
-    let note = |s: &'static str| text(s).text_size(px(13.)).text_color(MUTED);
-    if state.cache_phase.is_none() {
-        panel = panel.child(note(
-            "微信模式需要访问 LiteApp 网页缓存。引擎会在必要时备份并移走旧版 SDK 缓存。",
+    if state.proxy == ProxyState::Inactive && access == CacheAccess::Readable && !state.busy {
+        row = row.child(view().flex_1()).child(button(
+            "同意并启动微信模式",
+            true,
+            move || ui.dispatch(Command::EnableProxy),
         ));
     }
-    if access != CacheAccess::Readable || state.cache_phase.is_none() {
-        panel = panel.child(note(hint));
-    }
-    if let Some(message) = guidance(state)
-        && !matches!(access, CacheAccess::Denied | CacheAccess::Checking)
-    {
-        panel = panel.child(note(message));
-    }
+    let note = |s: &'static str| text(s).text_size(px(13.)).text_color(MUTED);
+    let mut panel = view().gap_2().child(row).child(note(hint));
     if access == CacheAccess::Denied {
         let major = os_version().0;
         let reset = reset_command(major);

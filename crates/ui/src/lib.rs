@@ -2,11 +2,8 @@ mod art;
 mod cache;
 mod discovery;
 mod tasks;
-mod updates;
 
-use channels_core::{
-    Backend, ClearFinished, Command, Filter, ProxyState, Query, Snapshot, StartMode,
-};
+use channels_core::{ClearFinished, Command, Filter, ProxyState, Query, Snapshot};
 use nsh_core::{
     element::{ImageSrc, desktop as desk},
     prelude::*,
@@ -37,13 +34,11 @@ struct Ui {
     state: Signal<Snapshot>,
     screen: Signal<Screen>,
     dir: Stored<PathBuf>,
-    port: u16,
     adding: Signal<bool>,
     clearing: Signal<Option<ClearFinished>>,
     selected: Signal<Vec<String>>,
     draft: Signal<String>,
     alert: Signal<String>,
-    confirm: Signal<Option<updates::Confirm>>,
 }
 
 impl Ui {
@@ -54,15 +49,11 @@ impl Ui {
         if matches!(
             cmd,
             Command::Create(_)
-                | Command::ChooseBackend(_)
                 | Command::Apply(..)
                 | Command::ClearFinished(_)
                 | Command::DownloadVideos(_)
-                | Command::Start(_)
-                | Command::Stop
                 | Command::RestoreNetwork
                 | Command::EnableProxy
-                | Command::Rollback
         ) {
             if self.state.with(|s| s.busy) {
                 return;
@@ -71,18 +62,14 @@ impl Ui {
         }
         self.alert.set(String::new());
         if self.send.with(|tx| tx.send(cmd)).is_err() {
-            self.alert.set("引擎管理线程已停止，请重新打开应用".into());
+            self.alert.set("下载服务已停止，请重新打开应用".into());
         }
     }
 
     fn go(self, screen: Screen) {
-        self.confirm.set(None);
         self.clearing.set(None);
         self.screen.set(screen);
         self.adding.set(false);
-        if screen == Screen::Discovery {
-            self.dispatch(Command::Discover);
-        }
         if let Screen::Tasks(filter) = screen {
             self.dispatch(Command::Query(Query { filter, page: 1 }));
         }
@@ -92,14 +79,6 @@ impl Ui {
         if self.send.with(|tx| tx.send(Command::Quit)).is_err() {
             desk::quit();
         }
-    }
-
-    fn open_log(self) {
-        spawn(async move {
-            if let Err(error) = open_path(self.dir.get().join("engine.log")).await {
-                self.alert.set(error);
-            }
-        });
     }
 }
 
@@ -147,20 +126,17 @@ pub fn window(
     tx: mpsc::UnboundedSender<Command>,
     mut updates: watch::Receiver<Snapshot>,
     dir: PathBuf,
-    port: u16,
 ) -> impl IntoElement {
     let ui = Ui {
         send: stored(tx),
         state: signal(Snapshot::default()),
         screen: signal(Screen::Tasks(Filter::All)),
         dir: stored(dir),
-        port,
         adding: signal(false),
         clearing: signal(None),
         selected: signal(Vec::new()),
         draft: signal(String::new()),
         alert: signal(String::new()),
-        confirm: signal(None),
     };
     spawn(async move {
         while updates.changed().await.is_ok() {
@@ -173,14 +149,6 @@ pub fn window(
                 ui.draft.set(String::new());
                 ui.adding.set(false);
                 ui.screen.set(Screen::Tasks(Filter::All));
-            }
-            if next.backend != ui.state.with(|s| s.backend) {
-                ui.selected.set(Vec::new());
-                ui.adding.set(false);
-                ui.clearing.set(None);
-            }
-            if next.backend == Backend::Go && next.service.is_none() {
-                ui.clearing.set(None);
             }
             if !ui.selected.with(Vec::is_empty) && ui.state.with(|s| s.discovery != next.discovery)
             {
@@ -376,24 +344,16 @@ fn sidebar(ui: Ui) -> View {
                 );
             if i < 5 {
                 item = item.child(
-                    text(move || {
-                        ui.state.with(|s| {
-                            if s.backend==Backend::Native || s.service.is_some() {
-                                s.page.counts[i].to_string()
-                            } else {
-                                String::new()
-                            }
-                        })
-                    })
-                    .text_size(px(12.))
-                    .text_color(MUTED),
+                    text(move || ui.state.with(|s| s.page.counts[i].to_string()))
+                        .text_size(px(12.))
+                        .text_color(MUTED),
                 );
             } else if screen == Screen::Discovery {
-                item=item.child(text(move ||ui.state.with(|s|s.discovery.videos.len().to_string())).text_size(px(12.)).text_color(ACCENT));
-            } else if screen == Screen::Service && ui.state.with(|s| {
-                matches!((&s.engine.installed, &s.engine.latest), (Some(current), Some(latest)) if latest > current)
-            }) {
-                item = item.child(text("新版本").text_color(ACCENT).text_size(px(12.)));
+                item = item.child(
+                    text(move || ui.state.with(|s| s.discovery.videos.len().to_string()))
+                        .text_size(px(12.))
+                        .text_color(ACCENT),
+                );
             }
             item
         }));
@@ -405,19 +365,22 @@ fn sidebar(ui: Ui) -> View {
             .items_center()
             .p_3()
             .on_press(move || ui.go(Screen::Service))
-            .child(view().w(px(8.)).h(px(8.)).rounded_full().bg(move || {
-                ui.state
-                    .with(|s| if s.service.is_some() { GREEN } else { MUTED })
-            }))
+            .child(
+                view()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(move || ui.state.with(|s| if s.ready { GREEN } else { MUTED })),
+            )
             .child(
                 text(move || {
                     ui.state.with(|s| {
-                        match (s.busy, &s.service, s.owned) {
+                        match (s.busy, &s.proxy, s.ready) {
                             (true, _, _) => "正在处理…",
-                            (_, None, _) if s.backend == Backend::Native => "内置下载可用",
-                            (_, None, _) => "Go 引擎未连接",
-                            (_, Some(_), true) => "本地引擎运行中",
-                            _ => "已连接外部引擎",
+                            (_, ProxyState::Pending, _) => "代理待恢复",
+                            (_, ProxyState::Active { .. }, _) => "微信模式运行中",
+                            (_, _, true) => "内置下载可用",
+                            _ => "任务记录不可用",
                         }
                         .to_string()
                     })
@@ -430,97 +393,6 @@ fn sidebar(ui: Ui) -> View {
 
 fn heading(label: &'static str) -> Text {
     text(label).text_size(px(24.)).font_weight(FontWeight::BOLD)
-}
-
-fn backend_selector(ui: Ui) -> View {
-    let selected = ui.state.with(|s| s.backend);
-    let mut row = view().flex_row().items_center().gap_2();
-    for (backend, label) in [(Backend::Native, "内置下载"), (Backend::Go, "Go 兼容")] {
-        row = row.child(button(label, selected == backend, move || {
-            if selected != backend {
-                ui.dispatch(Command::ChooseBackend(backend));
-            }
-        }));
-    }
-    row.child(view().flex_1()).child(
-        text(match selected {
-            Backend::Native => "当前使用内置下载引擎",
-            Backend::Go => "当前使用 Go 下载引擎",
-        })
-        .text_color(MUTED)
-        .text_size(px(12.)),
-    )
-}
-
-fn service_controls(ui: Ui) -> View {
-    let state = ui.state.get();
-    let mut group = view()
-        .gap_4()
-        .p_5()
-        .rounded(px(14.))
-        .border_1()
-        .border_color(LINE);
-    let mut actions = view().flex_row().items_center().gap_2();
-    if let Some(info) = &state.service {
-        let proxy = if info.proxy {
-            "正在监听"
-        } else {
-            "未监听"
-        };
-        let owner = if state.owned {
-            "退出应用时会停止此引擎。"
-        } else {
-            "此引擎由外部启动，退出应用后会继续运行。"
-        };
-        group = group
-            .child(text(format!(
-                "引擎版本    {}      ·      代理端口{proxy}",
-                info.version
-            )))
-            .child(text(owner).text_color(MUTED).text_size(px(14.)));
-        actions = actions.child(button("打开网页管理界面", false, move || {
-            spawn(async move {
-                if !open_url(format!("http://127.0.0.1:{}/", ui.port)).await {
-                    ui.alert.set("无法打开浏览器".into());
-                }
-            });
-        }));
-    } else if state.engine.installed.is_none() {
-        return group.child(
-            text("直链可直接使用内置下载。微信视频识别和查看旧任务需要安装并启动 Go 引擎。")
-                .text_size(px(14.))
-                .text_color(MUTED),
-        );
-    } else {
-        group = group.child(text("Go 引擎尚未连接").font_weight(FontWeight::SEMIBOLD));
-        if !state.owned && !state.busy {
-            // Keep download-only controls above the variable-height permission guidance.
-            return group
-                .child(actions
-                    .child(button("仅启动下载服务", false, move || {
-                        ui.dispatch(Command::Start(StartMode::DownloadOnly))
-                    }))
-                    .child(button("刷新连接", false, move || ui.dispatch(Command::Refresh))))
-                .child(view().h(px(1.)).bg(LINE))
-                .child(text("微信模式会临时接管系统代理，首次使用可能需要授权安装并信任根证书。仅下载模式不接管代理。")
-                    .text_color(MUTED).text_size(px(14.)))
-                .child(cache::panel(ui, &state));
-        }
-    }
-    if state.busy {
-        return group.child(text("正在处理，请稍候…"));
-    }
-    if state.owned {
-        if state.cache_phase.is_some() {
-            group = group.child(cache::panel(ui, &state));
-        }
-        actions = actions.child(button("停止本地引擎", false, move || {
-            ui.dispatch(Command::Stop)
-        }));
-    }
-    group.child(actions.child(button("刷新连接", false, move || {
-        ui.dispatch(Command::Refresh)
-    })))
 }
 
 fn proxy_panel(ui: Ui) -> View {
@@ -540,7 +412,7 @@ fn proxy_panel(ui: Ui) -> View {
         ),
         ProxyState::Inactive => (
             "未接管",
-            "仅在微信模式下接管。已开启的其他代理会保留。".into(),
+            "仅启动微信模式时临时接管。已有代理或自动代理设置会保留。".into(),
             MUTED,
         ),
         ProxyState::Pending => (
@@ -566,11 +438,6 @@ fn proxy_panel(ui: Ui) -> View {
             ProxyState::Pending => Some(button("恢复网络设置", false, move || {
                 ui.dispatch(Command::RestoreNetwork)
             })),
-            ProxyState::Inactive if state.owned && state.service.is_some_and(|s| s.proxy) => {
-                Some(button("开启系统代理", false, move || {
-                    ui.dispatch(Command::EnableProxy)
-                }))
-            }
             _ => None,
         };
         if let Some(action) = action {
@@ -584,19 +451,17 @@ fn service(ui: Ui) -> View {
     view()
         .flex_1()
         .gap_4()
-        .child(heading("本地引擎"))
-        .child(
-            text(format!("API    127.0.0.1:{}", ui.port))
-                .text_size(px(13.))
-                .text_color(MUTED),
-        )
+        .child(heading("微信模式"))
         .child(
             scroll().flex_1().child(
                 view()
                     .gap_4()
-                    .child(dynamic(move || service_controls(ui)))
+                    .child(view().p_4().gap_3().rounded(px(14.)).border_1().border_color(LINE)
+                        .child(text("自动发现视频").font_weight(FontWeight::SEMIBOLD))
+                        .child(text("启动后临时接管本机 HTTP 和 HTTPS 代理，检测视频号连接并只读扫描微信缓存。不会解密 HTTPS 或修改微信页面。").text_size(px(13.)).text_color(MUTED))
+                        .child(dynamic(move || cache::panel(ui,&ui.state.get()))))
                     .child(dynamic(move || proxy_panel(ui)))
-                    .child(dynamic(move || updates::panel(ui)))
+                    .child(view().flex_row().child(button("查看已发现视频",false,move||ui.go(Screen::Discovery))))
                     .child(
                         text("本地数据目录")
                             .font_weight(FontWeight::MEDIUM)
@@ -613,7 +478,7 @@ fn service(ui: Ui) -> View {
                         move || {
                             spawn(async move {
                                 if let Err(e) = open_path(ui.dir.get()).await {
-                                    ui.alert.set(format!("请先启动本地引擎。{e}"));
+                                    ui.alert.set(format!("无法打开数据目录。{e}"));
                                 }
                             });
                         },
@@ -631,10 +496,7 @@ fn log(ui: Ui) -> View {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(heading("本次会话"))
-                .child(button("打开本地引擎日志", false, move || {
-                    ui.open_log()
-                })),
+                .child(heading("本次会话")),
         )
         .child(scroll().flex_1().child(dynamic(move || {
             let mut list = view().gap_2();

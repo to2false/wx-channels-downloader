@@ -124,7 +124,6 @@ impl Catalog {
                 id,
                 title: short(&desc["description"]),
                 author: short(&node["contact"]["nickname"]),
-                from_wechat: true,
                 available: media.is_some(),
                 submitted: false,
             },

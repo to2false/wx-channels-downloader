@@ -1,13 +1,4 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p target
-for tag in v261106 v261123; do
-    asset="wx_video_download_${tag}_darwin_arm64.zip"
-    if [[ ! -s "target/$asset" ]]; then
-        gh release download "$tag" --repo ltaoo/wx_channels_download --pattern "$asset" --dir target
-    fi
-done
-
-# Store::import verifies each archive against the built-in release hashes.
 cargo test --locked --workspace -- --include-ignored

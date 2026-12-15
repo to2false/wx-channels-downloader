@@ -25,7 +25,7 @@ cat > "$contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSAppDataUsageDescription</key><string>微信模式需要访问微信的 LiteApp 网页缓存。引擎会在必要时备份并移走旧版 SDK 缓存，让视频号重新加载页面。仅下载模式无需此权限。</string>
+<key>NSAppDataUsageDescription</key><string>读取本机微信网页缓存中的视频号记录，用于在客户端选择视频下载。不会修改微信缓存。直链下载无需此权限。</string>
 </dict></plist>
 PLIST
 plutil -lint "$contents/Info.plist"

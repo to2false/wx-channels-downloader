@@ -1,4 +1,4 @@
-use std::{future::Future, path::PathBuf};
+use std::path::PathBuf;
 
 pub const PAGE_SIZE: usize = 30;
 
@@ -87,46 +87,6 @@ pub struct Page {
     pub counts: [usize; 5],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Service {
-    pub version: String,
-    pub proxy: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartMode {
-    DownloadOnly,
-    Configured,
-}
-
-pub trait DownloadEngine {
-    type Error: std::error::Error;
-
-    fn status(&self) -> impl Future<Output = Result<Service, Self::Error>>;
-    fn start(&mut self, mode: StartMode) -> impl Future<Output = Result<(), Self::Error>>;
-    fn stop(&mut self) -> impl Future<Output = Result<(), Self::Error>>;
-    fn tasks(&self, query: Query) -> impl Future<Output = Result<Page, Self::Error>>;
-    fn create(&self, url: &str) -> impl Future<Output = Result<(), Self::Error>>;
-    fn apply(&self, id: u64, action: Action) -> impl Future<Output = Result<(), Self::Error>>;
-    fn clear_finished(
-        &mut self,
-        target: ClearFinished,
-    ) -> impl Future<Output = Result<usize, Self::Error>>;
-    fn owned(&mut self) -> bool;
-    fn changed(&mut self) -> impl Future<Output = ()>;
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EngineInfo {
-    pub installed: Option<String>,
-    pub size: u64,
-    pub previous: Option<String>,
-    pub automatic: bool,
-    pub latest: Option<String>,
-    pub download_size: u64,
-    pub notes: String,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum ProxyState {
     #[default]
@@ -143,16 +103,15 @@ pub struct Video {
     pub id: String,
     pub title: String,
     pub author: String,
-    pub from_wechat: bool,
     pub submitted: bool,
     pub available: bool,
 }
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Discovery {
-    pub connected: bool,
+    pub detected: bool,
     pub videos: Vec<Video>,
-    pub warning: Option<String>,
+    pub scanned: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,45 +125,18 @@ pub enum CacheAccess {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CachePhase {
-    #[default]
-    NoReport,
-    Waiting,
-    Complete,
-    Denied,
-    Failed,
-}
-
 #[derive(Debug)]
 pub enum Command {
-    ChooseBackend(Backend),
     CheckCache,
     Discover,
-    ReadRecent,
     DownloadVideos(Vec<String>),
     EnableProxy,
     RestoreNetwork,
-    CheckUpdate,
-    SetAutomatic(bool),
-    Install(String),
-    Import(PathBuf),
-    Rollback,
-    Refresh,
-    Start(StartMode),
-    Stop,
     Query(Query),
     Create(String),
     Apply(u64, Action),
     ClearFinished(ClearFinished),
     Quit,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Backend {
-    #[default]
-    Native,
-    Go,
 }
 
 // Private playback information must never enter the UI snapshot or event log.
@@ -217,18 +149,12 @@ pub struct VideoSource {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
-    pub backend: Backend,
+    pub ready: bool,
     pub cache_access: CacheAccess,
-    pub cache_phase: Option<CachePhase>,
     pub discovery: Discovery,
-    pub reading_recent: bool,
+    pub scanning: bool,
     pub discovery_result: Option<String>,
-    pub engine: EngineInfo,
     pub proxy: ProxyState,
-    pub updating: Option<&'static str>,
-    pub update_message: Option<String>,
-    pub service: Option<Service>,
-    pub owned: bool,
     pub query: Query,
     pub page: Page,
     pub busy: bool,

@@ -56,12 +56,7 @@ fn row(ui: Ui, video: ReadSignal<Video>) -> View {
                             } else {
                                 &v.author
                             };
-                            let source = if v.from_wechat {
-                                "微信最近播放"
-                            } else {
-                                "引擎识别"
-                            };
-                            format!("{author}  ·  {source}")
+                            format!("{author}  ·  微信缓存")
                         })
                     })
                     .truncate()
@@ -75,7 +70,11 @@ fn row(ui: Ui, video: ReadSignal<Video>) -> View {
                 return view().child(text("已提交").text_color(GREEN).text_size(px(13.)));
             }
             if !item.available {
-                return view().child(text("请重新播放").text_color(MUTED).text_size(px(13.)));
+                return view().child(
+                    text("缺少有效播放信息")
+                        .text_color(MUTED)
+                        .text_size(px(13.)),
+                );
             }
             let active = selected();
             button(
@@ -96,63 +95,34 @@ fn row(ui: Ui, video: ReadSignal<Video>) -> View {
 
 fn connection(ui: Ui) -> View {
     let state = ui.state.get();
-    let online = state.service.is_some();
-    let linked = state.discovery.connected;
-    let status = if !online {
-        "尚未连接下载引擎"
-    } else if linked {
-        "视频号页面已连接"
-    } else if state.service.as_ref().is_some_and(|s| s.proxy) {
-        "等待视频号页面连接"
+    let active = matches!(state.proxy, ProxyState::Active { .. });
+    let status = if state.scanning {
+        "正在读取微信缓存…"
+    } else if state.discovery.detected {
+        "已检测到视频号相关连接"
+    } else if active {
+        "微信模式已启动，等待视频号连接"
     } else {
-        "仅下载模式 · 显示已有记录"
+        "本地记录 · 手动读取"
     };
-    let mut group = view().gap_2();
-    let mut line = view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
+    let mut group =
+        view().gap_2().child(
             view()
-                .w(px(8.))
-                .h(px(8.))
-                .rounded_full()
-                .bg(if linked { GREEN } else { MUTED }),
-        )
-        .child(text(status).text_size(px(13.)).text_color(MUTED))
-        .child(view().flex_1());
-    if state.reading_recent {
-        line = line.child(text("正在读取…").text_size(px(13.)).text_color(MUTED));
-    } else if linked {
-        line = line.child(button("读取微信最近播放", false, move || {
-            ui.dispatch(Command::ReadRecent)
-        }));
-    } else {
-        line = line.child(button("管理下载服务", false, move || {
-            ui.go(Screen::Service)
-        }));
-    }
-    group = group.child(line);
-    if let Some(message) = cache::guidance(&state) {
-        let done = state.cache_phase == Some(channels_core::CachePhase::Complete);
-        let mut row = view().flex_row().items_center().gap_2().child(
-            text(message)
-                .flex_1()
-                .text_color(if done { GREEN } else { ACCENT })
-                .text_size(px(13.)),
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .child(view().w(px(8.)).h(px(8.)).rounded_full().bg(if active {
+                    GREEN
+                } else {
+                    MUTED
+                }))
+                .child(text(status).flex_1().text_color(MUTED).text_size(px(13.)))
+                .child(button("管理下载服务", false, move || {
+                    ui.go(Screen::Service)
+                })),
         );
-        if !done && linked {
-            row = row.child(button("查看缓存状态", false, move || {
-                ui.go(Screen::Service)
-            }));
-        }
-        group = group.child(row);
-    }
-    if let Some(warning) = state.discovery.warning {
-        group = group.child(text(warning).text_color(ACCENT).text_size(px(13.)));
-    }
-    if let Some(result) = state.discovery_result {
-        group = group.child(text(result).text_color(MUTED).text_size(px(13.)));
+    if let Some(message) = state.discovery_result {
+        group = group.child(text(message).text_size(px(13.)).text_color(MUTED));
     }
     group
 }
@@ -169,11 +139,12 @@ pub(super) fn list(ui: Ui) -> View {
                 .items_center()
                 .child(heading("已发现视频"))
                 .child(view().flex_1())
-                .child(button("刷新", false, move || {
-                    ui.dispatch(Command::Discover)
+                .child(dynamic(move||{
+                    if ui.state.with(|s|s.scanning){return view()}
+                    let label=if ui.state.with(|s|s.discovery.scanned){"刷新"}else{"读取本地记录"};
+                    button(label,false,move||ui.dispatch(Command::Discover))
                 })),
         )
-        .child(dynamic(move || backend_selector(ui)))
         .child(dynamic(move || connection(ui)))
         .child(view().h(px(1.)).bg(LINE))
         .child(when(empty, move || {
@@ -191,12 +162,10 @@ pub(super) fn list(ui: Ui) -> View {
                 .child(
                     text(move || {
                         ui.state.with(|s| {
-                            let hint = if s.discovery.connected {
-                                "请播放一条普通视频，也可以手动读取微信最近播放。"
-                            } else if s.service.as_ref().is_some_and(|s| s.proxy) {
-                                "请关闭旧的视频号窗口，从微信侧栏重新打开并播放视频。"
+                            let hint = if s.discovery.scanned {
+                                "缓存中暂无视频详情。请在微信播放普通视频后刷新，部分微信版本可能不缓存详情。"
                             } else {
-                                "在服务管理中开启微信模式，再打开视频号播放视频。"
+                                "读取本机微信缓存，或在服务管理中启动微信模式自动发现。"
                             };
                             hint.to_owned()
                         })
@@ -236,6 +205,7 @@ pub(super) fn list(ui: Ui) -> View {
                         .text_color(MUTED)
                         .text_size(px(13.)),
                 );
+            footer=footer.child(text(format!("可选 {} 条",available.len())).text_color(MUTED).text_size(px(13.)));
             if !available.is_empty() {
                 let all = available.len() == count;
                 footer = footer.child(button(
@@ -248,7 +218,7 @@ pub(super) fn list(ui: Ui) -> View {
                 ));
             }
             footer = footer.child(view().flex_1());
-            if count > 0 && !state.busy {
+            if count > 0 && !state.busy && state.ready {
                 footer = footer
                     .child(text(format!("已选 {count} 条")).text_size(px(13.)))
                     .child(button("下载所选", true, move || {

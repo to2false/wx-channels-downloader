@@ -142,7 +142,7 @@ impl Blocks<'_> {
         let mut slots = vec![0; count as usize * 4];
         index.read_exact(&mut slots)?;
         let mut seen = HashSet::new();
-        for slot in slots.chunks_exact(4) {
+        for slot in slots.as_chunks::<4>().0 {
             let mut addr = u32_at(slot, 0);
             while addr >> 28 == 10 && seen.insert(addr) {
                 if seen.len() > 65536 || catalog.items.len() >= MAX_ITEMS {

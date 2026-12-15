@@ -1,6 +1,5 @@
 use super::{Backend, Mac, Session};
 use std::{
-    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream},
     os::unix::process::CommandExt,
@@ -17,14 +16,12 @@ pub struct Guard {
     pub port: u16,
 }
 impl Guard {
-    pub fn start(dir: &Path, port: u16, pid: u32, config: &Path) -> io::Result<Self> {
+    pub fn start(dir: &Path, port: u16) -> io::Result<Self> {
         let mut child = Command::new(std::env::current_exe()?)
             .process_group(0)
             .arg("--proxy-guard")
             .arg(dir)
             .arg(port.to_string())
-            .arg(pid.to_string())
-            .arg(config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -119,35 +116,8 @@ pub fn run_guard() -> io::Result<()> {
         .next()
         .and_then(|s| s.to_str()?.parse::<std::num::NonZeroU16>().ok())
         .ok_or_else(invalid)?;
-    let pid = args
-        .next()
-        .and_then(|s| s.to_str()?.parse::<std::num::NonZeroU32>().ok())
-        .ok_or_else(invalid)?;
-    let config = args.next().ok_or_else(invalid)?;
-    let path = Path::new(&config);
-    if path.parent() != Some(Path::new(&dir))
-        || !path
-            .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with(".engine-session-"))
-        || !path.is_file()
-    {
+    if args.next().is_some() {
         return Err(invalid());
     }
-    supervise(&Mac, Path::new(&dir), port.get(), || {
-        // Only terminate the orphan whose command still names this unique session config.
-        let pid = pid.to_string();
-        if let Ok(info) = Command::new("/bin/ps")
-            .args(["-ww", "-p", &pid, "-o", "command="])
-            .output()
-            && info.status.success()
-            && let Ok(cmd) = String::from_utf8(info.stdout)
-            && cmd.contains("/wx_video_download ")
-            && cmd
-                .trim_end()
-                .ends_with(&format!("--config {}", path.display()))
-        {
-            let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
-            let _ = fs::remove_file(path);
-        }
-    })
+    supervise(&Mac, Path::new(&dir), port.get(), || {})
 }

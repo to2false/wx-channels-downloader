@@ -1,57 +1,52 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
 mkdir -p target
 nsh_bin=${NSH_BIN:-nsh}
-export WX_ENGINE_TEST_PORT=$((49152 + RANDOM % 16384))
-test_home=$(mktemp -d "$PWD/target/nsh-home.XXXXXXXX")
-data="$test_home/Library/Application Support/com.to2false.channelsdownloader"
-mkdir -p "$data" "$test_home/Downloads"
-profiles="$test_home/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles"
-mkdir -p "$profiles"
-trap 'chmod 700 "$profiles"' EXIT
-chmod 000 "$profiles"
-cat > "$data/config.yaml" <<YAML
-api:
-  hostname: 127.0.0.1
-  port: $WX_ENGINE_TEST_PORT
-proxy:
-  enabled: false
-  system: false
-  skipInstallRootCert: true
-download:
-  dir: "$test_home/Downloads"
-  playDoneAudio: false
-update:
-  sources: []
-YAML
-
-# Keep this scenario out of automatic NSH discovery in the user's regular home.
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-export HOME="$test_home"
-echo "$test_home" > target/transfer-home.txt
-sed "s/TEST_PORT/$WX_ENGINE_TEST_PORT/g" tests/local-transfer.ts > target/LocalTransfer.test.ts
-# Use the same local history endpoint as the video page. Repeat the video
-# and include an album to verify deduplication and filtering.
-"$nsh_bin" test target/LocalTransfer.test.ts --junit target/transfer.xml &
-runner=$!
-while kill -0 "$runner" 2>/dev/null && [[ ! -s "$test_home/Downloads/status_.json" ]]; do
-    sleep 0.2
+export HOME
+HOME=$(mktemp -d "$PWD/target/nsh-home.XXXXXXXX")
+echo "$HOME" >target/transfer-home.txt
+profiles="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles"
+cache="$profiles/test/Cache/Cache_Data"
+data="$HOME/Library/Application Support/com.to2false.channelsdownloader"
+mkdir -p "$cache" "$HOME/Downloads" "$data" "$HOME/origin"
+echo 'download: {dir: "%UserDownloads%"}' > "$data/config.yaml"
+python3 - "$cache" <<'PY' &
+import gzip, http.server, json, os, pathlib, struct, sys
+root = pathlib.Path.home()/"origin"
+os.chdir(root)
+server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+origin = "http://127.0.0.1:"+str(server.server_port)
+(root/"sample.mp4").write_bytes(b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00")
+video = {"id":"101","contact":{"nickname":"测试作者"},"objectDesc":{"mediaType":4,"description":"露营日记","media":[{"url":origin+"/sample.mp4"}]}}
+items=[video,video,{"id":"102","objectDesc":{"mediaType":2}},{"id":"103","objectDesc":{"mediaType":4,"media":[]}}]
+body = gzip.compress(json.dumps({"data":{"objects":items}}).encode())
+key = b"1/0/https://channels.weixin.qq.com/feed"
+entry = struct.pack("<QIIII",0xfcfb6d1ba7725c30,5,len(key),0,0)+key+body+bytes(48)
+(pathlib.Path(sys.argv[1])/"0123456789abcdef_0").write_bytes(entry)
+(root/"port").write_text(str(server.server_port))
+server.serve_forever()
+PY
+server=$!
+trap 'chmod 700 "$profiles"; kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+for i in {1..100}; do
+    if [[ -s "$HOME/origin/port" ]]; then break; fi
+    sleep 0.1
 done
-if [[ -s "$test_home/Downloads/status_.json" ]]; then
-    origin="http://127.0.0.1:$WX_ENGINE_TEST_PORT"
-    video='{"platform":"wxchannels","content":{"id":"101","objectNonceId":"102","contact":{"username":"test","nickname":"测试作者"},"objectDesc":{"description":"露营日记","mediaType":4,"media":[{"url":"'"$origin"'/api/status?test=1"}]}}}'
-    album='{"platform":"wxchannels","content":{"id":"103","contact":{"username":"test"},"objectDesc":{"description":"相册","mediaType":2}}}'
-    curl -q -fsS --noproxy '*' --max-time 5 -H 'Content-Type: application/json' \
-        -d "{\"objects\":[$video,$video,$album]}" "$origin/api/browse_history/create" > "$test_home/history.json"
-fi
-wait "$runner"
-test -s "$data/engines/state.json"
-grep -q '"auto_disabled":true' "$data/engines/state.json"
-test -x "$data"/engines/v*/wx_video_download
-grep -q server_statuses "$test_home/Downloads/status_.json"
-grep -q server_statuses "$test_home/Downloads/露营日记_.mp4"
-grep -q server_statuses "$test_home/Downloads/露营日记.mp4"
-grep -q local-waiting.mp4 "$data/downloads.json"
-grep -q 'Downloader has been shut down' "$data/engine.log"
+port=$(cat "$HOME/origin/port")
+sed "s/TEST_PORT/$port/g" tests/local-transfer.ts > target/LocalTransfer.test.ts
+shasum -a 256 "$cache"/* > "$HOME/cache.sha256"
+chmod 000 "$profiles"
+"$nsh_bin" test target/LocalTransfer.test.ts --junit target/transfer.xml >target/denied.log 2>&1 &
+runner=$!
+while kill -0 "$runner" 2>/dev/null && [[ ! -e "$data/downloads.json" ]]; do sleep 0.1; done
+chmod 700 "$profiles"
+wait "$runner" || { code=$?; tail -25 target/denied.log; exit "$code"; }
+cat target/denied.log
+shasum -c "$HOME/cache.sha256"
+cmp "$HOME/origin/sample.mp4" "$HOME/Downloads/露营日记.mp4"
+cmp "$HOME/origin/sample.mp4" "$HOME/Downloads/sample.mp4"
+grep -q 'local-waiting.mp4' "$data/downloads.json"
+test ! -e "$data/proxy-recovery.json"
+test ! -e "$data/engines"
