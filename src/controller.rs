@@ -5,16 +5,12 @@ use crate::{
 use channels_core::{
     CertificateStatus, Command, HttpsEndpoint, PAGE_SIZE, ProxyState, Query, Snapshot, Source,
 };
-use proxy_manager::{
-    Activity, CertificateAuthority, Forwarder, Guard, HttpsProxy, Mac, install_root_certificate,
-    remove_root_certificate,
-};
+use proxy_manager::{Activity, CertificateAuthority, Forwarder, Guard, HttpsProxy, Mac};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
-use tempfile::NamedTempFile;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -26,81 +22,39 @@ fn record(state: &mut Snapshot, text: impl Into<String>) {
     state.events.truncate(100);
 }
 
-const CA_STATE: &str = "proxy-ca-fingerprint";
-
-fn clear_stale_ca(dir: &Path) -> io::Result<()> {
-    let path = dir.join(CA_STATE);
-    let Ok(value) = fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    let fingerprint = value.trim();
-    if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::other("代理根 CA 恢复记录无效"));
-    }
-    remove_root_certificate(fingerprint)?;
-    fs::remove_file(path)
-}
-
 struct Session {
     guard: Guard,
     proxy: Forwarder,
-    root_pem: NamedTempFile,
-    fingerprint: String,
 }
 
 impl Session {
     async fn start(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        clear_stale_ca(dir)?;
         let ca = CertificateAuthority::generate()?;
-        let fingerprint = ca.fingerprint();
-        let state_path = dir.join(CA_STATE);
-        let mut root_pem = tempfile::Builder::new()
-            .prefix("local-https-root-")
-            .suffix(".pem")
-            .tempfile_in(dir)?;
-        std::io::Write::write_all(&mut root_pem, ca.pem().as_bytes())?;
-        fs::write(&state_path, &fingerprint)?;
-        let proxy = Forwarder::bind_with_ca(0, ca).await?;
-        if let Err(error) = install_root_certificate(root_pem.path()) {
-            proxy.stop().await;
-            let _ = root_pem.close();
-            let _ = fs::remove_file(&state_path);
-            return Err(error);
-        }
+        let proxy = Forwarder::bind_with_ca(0, ca.clone()).await?;
         let port = proxy.port;
         let dir = dir.to_owned();
-        let guard = match tokio::task::spawn_blocking(move || Guard::start(&dir, port)).await? {
-            Ok(guard) => guard,
+        let result = tokio::task::spawn_blocking(move || Guard::start(&dir, port, &ca)).await?;
+        match result {
+            Ok(guard) => Ok(Self { guard, proxy }),
             Err(error) => {
-                let _ = remove_root_certificate(&fingerprint);
-                let _ = root_pem.close();
-                let _ = fs::remove_file(&state_path);
                 proxy.stop().await;
-                return Err(error);
+                Err(error)
             }
-        };
-        Ok(Self {
-            guard,
-            proxy,
-            root_pem,
-            fingerprint,
-        })
+        }
     }
 
     async fn stop(self) -> io::Result<()> {
         // Keep forwarding until the guard has restored both proxy settings.
         let result = tokio::task::spawn_blocking(move || self.guard.stop()).await;
         self.proxy.stop().await;
-        let removed = remove_root_certificate(&self.fingerprint);
-        let state_path = self.root_pem.path().with_file_name(CA_STATE);
-        self.root_pem.close()?;
-        if removed.is_ok() {
-            let _ = fs::remove_file(state_path);
-        }
-        result??;
-        removed
+        result?
     }
+}
+
+async fn recover(dir: &Path) -> io::Result<bool> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || proxy_manager::recover(&Mac, &dir)).await?
 }
 
 async fn restore(session: &mut Option<Session>, dir: &Path) -> io::Result<bool> {
@@ -108,7 +62,7 @@ async fn restore(session: &mut Option<Session>, dir: &Path) -> io::Result<bool> 
         Some(running) => running.stop().await.map(|_| true),
         None => Ok(false),
     };
-    let recovered = proxy_manager::recover(&Mac, dir)?;
+    let recovered = recover(dir).await?;
     Ok(stopped? || recovered)
 }
 
@@ -173,8 +127,8 @@ pub async fn run(
     let mut session: Option<Session> = None;
     let mut https: Option<HttpsProxy> = None;
     let mut checks = JoinSet::<io::Result<bool>>::new();
-    match proxy_manager::recover(&Mac, &dir) {
-        Ok(true) => record(&mut state, "已恢复上次退出时遗留的代理设置"),
+    match recover(&dir).await {
+        Ok(true) => record(&mut state, "已清理上次退出时遗留的代理或证书设置"),
         Err(e) => {
             state.proxy = ProxyState::Pending;
             report(&mut state, e.to_string());

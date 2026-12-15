@@ -1,4 +1,4 @@
-use super::{Backend, Mac, Session};
+use super::{Backend, CertificateAuthority, Mac, Session, macos::install_root_certificate};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream},
@@ -16,7 +16,7 @@ pub struct Guard {
     pub port: u16,
 }
 impl Guard {
-    pub fn start(dir: &Path, port: u16) -> io::Result<Self> {
+    pub fn start(dir: &Path, port: u16, ca: &CertificateAuthority) -> io::Result<Self> {
         let mut child = Command::new(std::env::current_exe()?)
             .process_group(0)
             .arg("--proxy-guard")
@@ -26,8 +26,24 @@ impl Guard {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
+        output.read_line(&mut line)?;
+        if line.trim() != "ready" {
+            finish(child)?;
+            return Err(io::Error::other("代理守护进程未就绪"));
+        }
+        // The guard now owns the lock and can roll back even if the client disappears.
+        if let Err(error) = install_root_certificate(dir, ca) {
+            drop(child.stdin.take());
+            if let Err(cleanup) = finish(child) {
+                return Err(io::Error::other(format!("{error}。{cleanup}")));
+            }
+            return Err(error);
+        }
+        child.stdin.as_mut().unwrap().write_all(b"y")?;
+        line.clear();
+        output.read_line(&mut line)?;
         if line.trim().is_empty() {
             finish(child)?;
             return Err(io::Error::other("代理守护进程启动失败"));
@@ -76,7 +92,14 @@ pub fn supervise(
     on_disconnect: impl FnOnce(),
 ) -> io::Result<()> {
     healthy(port)?;
-    let session = Session::begin(net, dir, port)?;
+    let session = Session::begin_with(net, dir, port, || {
+        writeln!(io::stdout(), "ready")?;
+        let mut ack = [0];
+        if io::stdin().read(&mut ack)? == 0 || ack != *b"y" {
+            return Err(io::Error::other("代理启动已取消"));
+        }
+        Ok(())
+    })?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut byte = [0];

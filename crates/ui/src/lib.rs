@@ -418,12 +418,12 @@ fn proxy_panel(ui: Ui) -> View {
         ),
         ProxyState::Inactive => (
             "未接管",
-            "微信模式会解析视频号 HTTPS 响应并识别媒体。已有代理会保留。".into(),
+            "开启时需授权信任本次根 CA，关闭后撤销信任。已有代理会保留。".into(),
             MUTED,
         ),
         ProxyState::Pending => (
             "待恢复",
-            "检测到代理恢复记录，请重试。若其他实例正在管理代理，请在该实例中操作。".into(),
+            "代理设置或根 CA 信任待恢复，请重试。若其他实例正在管理代理，请在该实例中操作。".into(),
             ACCENT,
         ),
     };

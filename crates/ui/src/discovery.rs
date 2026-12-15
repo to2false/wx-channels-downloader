@@ -158,14 +158,14 @@ pub(super) fn controls(ui: Ui) -> View {
     let mut group = view().gap_2().child(row);
     if source == Source::Idle && !state.scanning {
         group = group.child(
-            text("微信模式会临时开启系统代理，仅识别明文 HTTP 视频。退出应用时恢复代理。")
+            text("微信模式会临时开启系统代理，并请求管理员授权信任本次根 CA，用于解析视频号 HTTPS 数据。关闭模式时恢复代理并撤销信任。")
                 .text_size(px(13.))
                 .text_color(MUTED),
         );
     }
     if state.discovery.https_detected {
         group = group.child(
-            text("检测到视频号相关 HTTPS 连接，代理无法读取其中的视频信息。")
+            text("已建立视频号 HTTPS 连接，正在识别视频。")
                 .text_size(px(13.))
                 .text_color(MUTED),
         );
@@ -221,7 +221,7 @@ pub(super) fn list(ui: Ui) -> View {
                             let hint = match s.discovery.source {
                                 Source::Idle => "开启微信模式自动识别，或选择本机数据源。",
                                 Source::Proxy => {
-                                    "在微信里播放视频。仅支持无需登录凭据的明文 HTTP MP4。"
+                                    "请在微信中播放视频。客户端会识别视频号 HTTPS 响应和可直接下载的 MP4。"
                                 }
                                 Source::Listening => {
                                     "等待本机工具上报。打开微信页面本身不会发送记录。"

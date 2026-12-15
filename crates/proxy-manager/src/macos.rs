@@ -1,9 +1,13 @@
-use super::{Backend, Device, Endpoint};
+use super::{Backend, CA_STATE, CertificateAuthority, Device, Endpoint};
+use sha2::{Digest, Sha256};
 use std::{
+    fs,
     io::{self, Write},
     path::Path,
     process::{Command, Output, Stdio},
 };
+use tempfile::NamedTempFile;
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 
 pub struct Mac;
 
@@ -18,7 +22,21 @@ fn keychain() -> io::Result<std::path::PathBuf> {
     Err(io::Error::other("找不到 macOS 登录钥匙串"))
 }
 
-pub fn install_root_certificate(path: &Path) -> io::Result<()> {
+fn save_root(dir: &Path, ca: &CertificateAuthority) -> io::Result<()> {
+    let mut state = NamedTempFile::new_in(dir)?;
+    write!(state, "{}\n{}", ca.fingerprint(), ca.pem())?;
+    state.as_file().sync_all()?;
+    state
+        .persist_noclobber(dir.join(CA_STATE))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(super) fn install_root_certificate(dir: &Path, ca: &CertificateAuthority) -> io::Result<()> {
+    let login = keychain()?;
+    let mut certificate = NamedTempFile::new_in(dir)?;
+    certificate.write_all(ca.pem().as_bytes())?;
+    save_root(dir, ca)?;
     let output = Command::new("/usr/bin/security")
         .args([
             "add-trusted-cert",
@@ -31,8 +49,8 @@ pub fn install_root_certificate(path: &Path) -> io::Result<()> {
             "basic",
             "-k",
         ])
-        .arg(keychain()?)
-        .arg(path)
+        .arg(login)
+        .arg(certificate.path())
         .output()?;
     if output.status.success() {
         Ok(())
@@ -41,18 +59,51 @@ pub fn install_root_certificate(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn remove_root_certificate(fingerprint: &str) -> io::Result<()> {
+fn saved_root(dir: &Path) -> io::Result<(String, CertificateDer<'static>)> {
+    let state = fs::read_to_string(dir.join(CA_STATE))?;
+    let mut lines = state.trim().splitn(2, '\n');
+    let fingerprint = lines.next().unwrap_or_default();
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("代理根 CA 恢复记录无效"));
+    }
+    // Older clients retained only a fingerprint. Match the exact certificate, never just its name.
+    let legacy;
+    let pem = if let Some(pem) = lines.next() {
+        pem.as_bytes()
+    } else {
+        legacy = keychain_roots()?;
+        &legacy
+    };
+    let der = matching_root(pem, fingerprint)?
+        .ok_or_else(|| io::Error::other("未找到与恢复指纹匹配的代理根 CA，已保留恢复记录"))?;
+    Ok((fingerprint.to_owned(), der))
+}
+
+fn keychain_roots() -> io::Result<Vec<u8>> {
     let output = Command::new("/usr/bin/security")
-        .args(["delete-certificate", "-Z", fingerprint])
+        .args([
+            "find-certificate",
+            "-a",
+            "-p",
+            "-c",
+            "Channels Local HTTPS Root CA",
+        ])
         .arg(keychain()?)
         .output()?;
-    if output.status.success()
-        || String::from_utf8_lossy(&output.stderr).contains("could not be found")
-    {
-        Ok(())
-    } else {
-        Err(io::Error::other("无法从登录钥匙串移除本次代理根 CA"))
+    if !output.status.success() {
+        return Err(io::Error::other("无法核对登录钥匙串中的代理根 CA"));
     }
+    Ok(output.stdout)
+}
+
+fn matching_root(pem: &[u8], fingerprint: &str) -> io::Result<Option<CertificateDer<'static>>> {
+    for der in CertificateDer::pem_slice_iter(pem) {
+        let der = der.map_err(io::Error::other)?;
+        if format!("{:X}", Sha256::digest(der.as_ref())).eq_ignore_ascii_case(fingerprint) {
+            return Ok(Some(der));
+        }
+    }
+    Ok(None)
 }
 
 fn checked(output: Output) -> io::Result<String> {
@@ -145,6 +196,36 @@ fn effective(data: &str, port: u16) -> bool {
 }
 
 impl Backend for Mac {
+    fn remove_root(&self, dir: &Path) -> io::Result<()> {
+        let (fingerprint, der) = saved_root(dir)?;
+        let mut certificate = NamedTempFile::new_in(dir)?;
+        certificate.write_all(der.as_ref())?;
+        let trust = Command::new("/usr/bin/security")
+            .args(["remove-trusted-cert", "-d"])
+            .arg(certificate.path())
+            .env("LC_ALL", "C")
+            .output()?;
+        let error = String::from_utf8_lossy(&trust.stderr);
+        if !trust.status.success()
+            && !(error.contains("SecTrustSettingsRemoveTrustSettings")
+                && error.contains("could not be found"))
+        {
+            return Err(io::Error::other(
+                "无法撤销本次代理根 CA 的管理员信任，请重试恢复",
+            ));
+        }
+        let deleted = Command::new("/usr/bin/security")
+            .args(["delete-certificate", "-Z", &fingerprint])
+            .arg(keychain()?)
+            .output()?;
+        if !deleted.status.success() && matching_root(&keychain_roots()?, &fingerprint)?.is_some() {
+            return Err(io::Error::other(
+                "无法从登录钥匙串移除本次代理根 CA，请重试恢复",
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_effective(&self, port: u16) -> io::Result<()> {
         for attempt in 0..=5 {
             if attempt > 0 {
@@ -225,6 +306,26 @@ impl Backend for Mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_record_preserves_only_the_matching_public_root() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ca = CertificateAuthority::generate()?;
+        save_root(dir.path(), &ca)?;
+        let path = dir.path().join(CA_STATE);
+        assert!(!fs::read_to_string(&path)?.contains("PRIVATE KEY"));
+        let other = CertificateAuthority::generate()?;
+        assert!(save_root(dir.path(), &other).is_err());
+        let (fingerprint, der) = saved_root(dir.path())?;
+        assert_eq!(fingerprint, ca.fingerprint());
+        assert_eq!(
+            der,
+            CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap()
+        );
+        fs::write(&path, format!("{fingerprint}\n{}", other.pem()))?;
+        assert!(saved_root(dir.path()).is_err());
+        assert!(path.exists());
+        Ok(())
+    }
     #[test]
     fn parse_networksetup_without_guessing_missing_flags() {
         assert_eq!(

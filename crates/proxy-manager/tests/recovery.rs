@@ -34,6 +34,15 @@ impl Backend for Settings<'_> {
         }
         fs::write(self.0.join(secure.to_string()), serde_json::to_vec(value)?)
     }
+    fn remove_root(&self, dir: &Path) -> io::Result<()> {
+        if dir.join("deny-cleanup").exists() {
+            return Err(io::Error::other("permission denied"));
+        }
+        fs::write(
+            dir.join("removed"),
+            fs::read(dir.join("proxy-ca-fingerprint"))?,
+        )
+    }
 }
 
 #[test]
@@ -60,6 +69,11 @@ fn restore_only_owned_protocols_after_restart() -> io::Result<()> {
     let session = Session::begin(&settings, dir.path(), 2023)?;
     assert_eq!(settings.read(&device, true)?, Endpoint::local(2023));
     assert!(recover(&settings, dir.path()).is_err());
+    let ca = dir.path().join("proxy-ca-fingerprint");
+    fs::write(&ca, "active")?;
+    assert!(Session::begin(&settings, dir.path(), 2024).is_err());
+    assert!(recover(&settings, dir.path()).is_err());
+    assert_eq!(fs::read_to_string(&ca)?, "active");
     drop(session);
     settings.write(&device, true, &Endpoint::local(7890))?;
     fs::write(dir.path().join("deny-restore"), "")?;
@@ -69,7 +83,16 @@ fn restore_only_owned_protocols_after_restart() -> io::Result<()> {
     assert!(recover(&settings, dir.path())?);
     assert_eq!(settings.read(&device, false)?, old);
     assert_eq!(settings.read(&device, true)?, Endpoint::local(7890));
+    assert!(!ca.exists());
     assert!(!recover(&settings, dir.path())?);
+    fs::write(&ca, "pending")?;
+    fs::write(dir.path().join("deny-cleanup"), "")?;
+    assert!(proxy_manager::pending(dir.path()));
+    assert!(recover(&settings, dir.path()).is_err());
+    assert!(ca.exists());
+    fs::remove_file(dir.path().join("deny-cleanup"))?;
+    assert!(recover(&settings, dir.path())?);
+    assert!(!proxy_manager::pending(dir.path()));
     assert!(Session::begin(&settings, dir.path(), 2023).is_err());
     assert_eq!(settings.read(&device, false)?, old);
     Ok(())
@@ -90,13 +113,13 @@ fn guard_process() -> io::Result<()> {
 #[test]
 fn guard_restores_after_parent_and_listener_disappear() -> io::Result<()> {
     use std::{
-        io::Write,
+        io::{BufRead, BufReader, Write},
         net::TcpListener,
         process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
-    for event in ["quit", "client-crash", "engine-crash"] {
+    for event in ["quit", "client-crash", "engine-crash", "startup-crash"] {
         let dir = tempfile::tempdir()?;
         let net = Settings(dir.path());
         let device = net.primary()?;
@@ -110,18 +133,24 @@ fn guard_restores_after_parent_and_listener_disappear() -> io::Result<()> {
             .args(["--exact", "guard_process", "--nocapture"])
             .env("WX_TEST_RECOVERY_DIR", dir.path())
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
         let mut pipe = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().ends_with("ready")));
+        assert_eq!(net.read(&device, true)?, Endpoint::default());
+        fs::write(dir.path().join("proxy-ca-fingerprint"), "active")?;
+        assert!(recover(&net, dir.path()).is_err());
         let start = Instant::now();
-        while net.read(&device, true).ok() != Some(Endpoint::local(port)) {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(20));
+        if event != "startup-crash" {
+            pipe.write_all(b"y")?;
+            assert_eq!(lines.next().unwrap()?, "Wi-Fi");
+            assert_eq!(net.read(&device, true)?, Endpoint::local(port));
         }
         match event {
             "quit" => pipe.write_all(b"q")?,
-            "client-crash" => drop(pipe),
+            "client-crash" | "startup-crash" => drop(pipe),
             _ => drop(listener),
         }
         while child.try_wait()?.is_none() {
@@ -132,6 +161,8 @@ fn guard_restores_after_parent_and_listener_disappear() -> io::Result<()> {
             dir.path().join("disconnected").exists(),
             event == "client-crash"
         );
+        assert!(!dir.path().join("proxy-ca-fingerprint").exists());
+        assert_eq!(fs::read_to_string(dir.path().join("removed"))?, "active");
         assert!(!proxy_manager::pending(dir.path()));
         for secure in [false, true] {
             assert_eq!(net.read(&device, secure)?, Endpoint::default())

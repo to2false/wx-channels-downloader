@@ -30,12 +30,12 @@ test("下载列表和服务管理可以切换，打开服务页面不会启动�
   await app.press("重新检测");
   await app.waitFor("macOS 验证未通过", { timeout: 6000 });
   await app.press("配置说明");
-  await app.waitFor("仅为使用方配置代理证书");
+  await app.waitFor("仅为使用方配置根 CA");
   expect(app.texts()).toContain("未接管");
   await app.press("停止 HTTPS 代理");
   await app.waitFor("启动 HTTPS 代理");
   expect(app.texts()).not.toContain("复制证书路径");
-  expect(app.texts()).not.toContain("仅为使用方配置代理证书");
+  expect(app.texts()).not.toContain("仅为使用方配置根 CA");
   await app.press("运行日志");
   expect(app.texts()).toContain("本次会话");
   await app.press("全部任务");

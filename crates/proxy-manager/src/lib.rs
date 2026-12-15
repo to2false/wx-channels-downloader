@@ -5,7 +5,7 @@ pub use https::{CertificateAuthority, HttpsProxy};
 mod guard;
 mod macos;
 pub use guard::{Guard, run_guard, supervise};
-pub use macos::{Mac, install_root_certificate, remove_root_certificate};
+pub use macos::Mac;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const JOURNAL: &str = "proxy-recovery.json";
+const CA_STATE: &str = "proxy-ca-fingerprint";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Endpoint {
@@ -52,6 +53,7 @@ pub trait Backend {
     fn check_conflicts(&self) -> io::Result<()>;
     fn read(&self, device: &Device, secure: bool) -> io::Result<Endpoint>;
     fn write(&self, device: &Device, secure: bool, value: &Endpoint) -> io::Result<()>;
+    fn remove_root(&self, dir: &Path) -> io::Result<()>;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,17 +75,39 @@ fn lock(dir: &Path) -> io::Result<File> {
 }
 
 pub fn pending(dir: &Path) -> bool {
-    dir.join(JOURNAL).exists()
+    dir.join(JOURNAL).exists() || dir.join(CA_STATE).exists()
 }
 
 pub fn recover(net: &impl Backend, dir: &Path) -> io::Result<bool> {
-    if !dir.join(JOURNAL).try_exists()? {
+    if !dir.join(JOURNAL).try_exists()? && !dir.join(CA_STATE).try_exists()? {
         return Ok(false);
     }
     let _lock = lock(dir)?;
-    let journal: Journal = serde_json::from_reader(File::open(dir.join(JOURNAL))?)?;
-    journal.restore(net, dir)?;
+    let network = (|| -> io::Result<()> {
+        if dir.join(JOURNAL).try_exists()? {
+            let journal: Journal = serde_json::from_reader(File::open(dir.join(JOURNAL))?)?;
+            journal.restore(net, dir)?;
+        }
+        Ok(())
+    })();
+    finish_recovery(net, dir, network)?;
     Ok(true)
+}
+
+// Attempt both repairs under the same lock, even if restoring the network failed.
+fn finish_recovery(net: &impl Backend, dir: &Path, network: io::Result<()>) -> io::Result<()> {
+    let certificate = (|| -> io::Result<()> {
+        let path = dir.join(CA_STATE);
+        if path.try_exists()? {
+            net.remove_root(dir)?;
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    })();
+    match (network, certificate) {
+        (Err(a), Err(b)) => Err(io::Error::other(format!("{a}。{b}"))),
+        (result, Ok(())) | (Ok(()), result) => result,
+    }
 }
 
 impl Journal {
@@ -127,9 +151,18 @@ pub struct Session<'a, B> {
 }
 impl<'a, B: Backend> Session<'a, B> {
     pub fn begin(net: &'a B, dir: &'a Path, port: u16) -> io::Result<Self> {
+        Self::begin_with(net, dir, port, || Ok(()))
+    }
+
+    fn begin_with(
+        net: &'a B,
+        dir: &'a Path,
+        port: u16,
+        before_enable: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Self> {
         let lock = lock(dir)?;
-        if dir.join(JOURNAL).try_exists()? {
-            return Err(io::Error::other("请先恢复上次的系统代理设置"));
+        if dir.join(JOURNAL).try_exists()? || dir.join(CA_STATE).try_exists()? {
+            return Err(io::Error::other("请先恢复上次的系统代理和证书设置"));
         }
         let device = net.primary()?;
         net.check_conflicts()?;
@@ -152,7 +185,7 @@ impl<'a, B: Backend> Session<'a, B> {
             saved,
             _lock: lock,
         };
-        if let Err(e) = session.enable() {
+        if let Err(e) = before_enable().and_then(|_| session.enable()) {
             session.restore()?;
             return Err(e);
         }
@@ -187,6 +220,7 @@ impl<'a, B: Backend> Session<'a, B> {
         self.net.verify_effective(self.saved.port)
     }
     pub fn restore(self) -> io::Result<()> {
-        self.saved.restore(self.net, self.dir)
+        let network = self.saved.restore(self.net, self.dir);
+        finish_recovery(self.net, self.dir, network)
     }
 }
