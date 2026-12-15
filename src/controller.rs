@@ -335,6 +335,21 @@ pub async fn run(
                 }
                 continue;
             }
+            Command::ReadDetailLink(link) => {
+                if !matches!(state.discovery.source, Source::Local { page: true })
+                    || !requests.is_empty()
+                {
+                    continue;
+                }
+                if let Some(service) = service.clone() {
+                    reading_page = true;
+                    state.scanning = true;
+                    state.discovery_result = None;
+                    requests
+                        .spawn(async move { service.detail_link(&link).await.map(Update::Detail) });
+                }
+                continue;
+            }
             Command::ReadRecent => {
                 if !matches!(state.discovery.source, Source::Local { page: true })
                     || !requests.is_empty()

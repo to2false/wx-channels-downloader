@@ -40,6 +40,7 @@ struct Ui {
     clearing: Signal<Option<ClearFinished>>,
     selected: Signal<Vec<String>>,
     draft: Signal<String>,
+    discovery_link: Signal<String>,
     alert: Signal<String>,
 }
 
@@ -139,6 +140,7 @@ pub fn window(
         clearing: signal(None),
         selected: signal(Vec::new()),
         draft: signal(String::new()),
+        discovery_link: signal(String::new()),
         alert: signal(String::new()),
     };
     spawn(async move {

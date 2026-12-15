@@ -151,6 +151,7 @@ pub enum Command {
     StopDiscovery,
     Discover,
     DownloadVideos(Vec<String>),
+    ReadDetailLink(String),
     EnableProxy,
     StartHttps,
     CheckHttps,

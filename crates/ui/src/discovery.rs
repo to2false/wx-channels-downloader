@@ -1,5 +1,6 @@
 use super::*;
 use channels_core::Video;
+use nsh_core::element::input;
 
 fn row(ui: Ui, video: ReadSignal<Video>) -> View {
     let selected = move || video.with(|v| ui.selected.with(|ids| ids.contains(&v.id)));
@@ -156,6 +157,33 @@ pub(super) fn controls(ui: Ui) -> View {
         }));
     }
     let mut group = view().gap_2().child(row);
+    if matches!(source, Source::Local { page: true }) && !state.scanning {
+        let submit = move || {
+            let link = ui.discovery_link.get();
+            if !link.trim().is_empty() {
+                ui.dispatch(Command::ReadDetailLink(link));
+            }
+        };
+        group = group.child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(
+                    input()
+                        .flex_1()
+                        .h(px(34.))
+                        .px_2()
+                        .bg(SIDE)
+                        .rounded(px(6.))
+                        .text_size(px(14.))
+                        .placeholder("粘贴视频号分享链接获取详情")
+                        .value(ui.discovery_link)
+                        .on_change(move |value: &str| ui.discovery_link.set(value.to_owned()))
+                        .on_submit(move |_: &str| submit()),
+                )
+                .child(button("获取详情", false, submit)),
+        );
+    }
     if source == Source::Idle && !state.scanning {
         group = group.child(
             text("微信模式会临时开启系统代理，并请求管理员授权信任本次根 CA，用于解析视频号 HTTPS 数据。关闭模式时恢复代理并撤销信任。")
