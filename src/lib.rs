@@ -1,4 +1,5 @@
 mod controller;
+mod discovery;
 mod downloads;
 
 use channels_core::Snapshot;
