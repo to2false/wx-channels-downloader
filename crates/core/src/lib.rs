@@ -144,8 +144,30 @@ pub struct Discovery {
     pub warning: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheAccess {
+    #[default]
+    Unchecked,
+    Checking,
+    Readable,
+    Missing,
+    Denied,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CachePhase {
+    #[default]
+    NoReport,
+    Waiting,
+    Complete,
+    Denied,
+    Failed,
+}
+
 #[derive(Debug)]
 pub enum Command {
+    CheckCache,
     Discover,
     ReadRecent,
     DownloadVideos(Vec<String>),
@@ -167,6 +189,8 @@ pub enum Command {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    pub cache_access: CacheAccess,
+    pub cache_phase: Option<CachePhase>,
     pub discovery: Discovery,
     pub reading_recent: bool,
     pub discovery_result: Option<String>,

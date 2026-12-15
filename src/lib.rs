@@ -18,8 +18,8 @@ pub fn App() -> impl IntoElement {
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|port| *port != 0)
         .unwrap_or(2022);
-    let dir = PathBuf::from(std::env::var_os("HOME").expect("无法确定用户目录"))
-        .join("Library/Application Support/com.to2false.channelsdownloader");
+    let home = PathBuf::from(std::env::var_os("HOME").expect("无法确定用户目录"));
+    let dir = home.join("Library/Application Support/com.to2false.channelsdownloader");
     let (tx, rx) = mpsc::unbounded_channel();
     let (output, updates) = watch::channel(Snapshot::default());
     let workdir = dir.clone();
@@ -35,7 +35,17 @@ pub fn App() -> impl IntoElement {
                 GoEngine::new(port, store.executable(), workdir).map(|engine| (store, engine))
             });
             match local {
-                Ok((store, engine)) => controller::run(store, engine, recovery, rx, output).await,
+                Ok((store, engine)) => {
+                    controller::run(
+                        store,
+                        engine,
+                        recovery,
+                        engine_go::wechat_profiles(&home),
+                        rx,
+                        output,
+                    )
+                    .await
+                }
                 Err(err) => {
                     output.send_modify(|s| {
                         s.notice = Some(match recovery {

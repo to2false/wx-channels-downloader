@@ -1,3 +1,5 @@
+mod cache;
+pub use cache::{probe_cache, wechat_profiles};
 mod discovery;
 mod network;
 pub use discovery::Recent;
@@ -45,6 +47,7 @@ pub enum Error {
 }
 
 pub struct GoEngine {
+    log: cache::EngineLog,
     catalog: discovery::Catalog,
     port: u16,
     base: String,
@@ -66,6 +69,7 @@ impl GoEngine {
             .timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
+            log: Default::default(),
             catalog: Default::default(),
             port,
             base: format!("http://127.0.0.1:{port}/api"),
@@ -145,6 +149,7 @@ impl DownloadEngine for GoEngine {
             command.arg("server");
         }
         let log = fs::File::create(self.dir.join("engine.log"))?;
+        self.log = Default::default();
         self.child = Some(
             command
                 .current_dir(&self.dir)

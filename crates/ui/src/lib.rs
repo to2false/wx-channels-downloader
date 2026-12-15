@@ -1,4 +1,5 @@
 mod art;
+mod cache;
 mod discovery;
 mod tasks;
 mod updates;
@@ -421,7 +422,7 @@ fn service_controls(ui: Ui) -> View {
         .border_1()
         .border_color(LINE);
     let mut actions = view().flex_row().items_center().gap_2();
-    if let Some(info) = state.service {
+    if let Some(info) = &state.service {
         let proxy = if info.proxy {
             "正在监听"
         } else {
@@ -452,24 +453,28 @@ fn service_controls(ui: Ui) -> View {
                 .text_color(MUTED),
         );
     } else {
-        group = group
-            .child(text("尚未连接下载服务").font_weight(FontWeight::SEMIBOLD))
-            .child(text("微信模式会临时接管系统代理，首次使用可能需要授权安装并信任根证书。仅下载模式不接管代理。")
-                .text_color(MUTED).text_size(px(14.)));
-        if !state.owned {
-            actions = actions
-                .child(button("同意并启动微信模式", true, move || {
-                    ui.dispatch(Command::Start(StartMode::Configured))
-                }))
-                .child(button("仅启动下载服务", false, move || {
-                    ui.dispatch(Command::Start(StartMode::DownloadOnly))
-                }));
+        group = group.child(text("尚未连接下载服务").font_weight(FontWeight::SEMIBOLD));
+        if !state.owned && !state.busy {
+            // Keep download-only controls above the variable-height permission guidance.
+            return group
+                .child(actions
+                    .child(button("仅启动下载服务", false, move || {
+                        ui.dispatch(Command::Start(StartMode::DownloadOnly))
+                    }))
+                    .child(button("刷新连接", false, move || ui.dispatch(Command::Refresh))))
+                .child(view().h(px(1.)).bg(LINE))
+                .child(text("微信模式会临时接管系统代理，首次使用可能需要授权安装并信任根证书。仅下载模式不接管代理。")
+                    .text_color(MUTED).text_size(px(14.)))
+                .child(cache::panel(ui, &state));
         }
     }
     if state.busy {
         return group.child(text("正在处理，请稍候…"));
     }
     if state.owned {
+        if state.cache_phase.is_some() {
+            group = group.child(cache::panel(ui, &state));
+        }
         actions = actions.child(button("停止本地引擎", false, move || {
             ui.dispatch(Command::Stop)
         }));

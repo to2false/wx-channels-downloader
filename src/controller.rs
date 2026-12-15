@@ -1,4 +1,6 @@
-use channels_core::{Command, DownloadEngine, PAGE_SIZE, ProxyState, Query, Snapshot, StartMode};
+use channels_core::{
+    CacheAccess, Command, DownloadEngine, PAGE_SIZE, ProxyState, Query, Snapshot, StartMode,
+};
 use engine_go::{
     Error, GoEngine,
     updates::{self, Prepared, Release, Store},
@@ -43,6 +45,7 @@ async fn refresh(engine: &mut GoEngine, state: &mut Snapshot) {
     let previous = state.service.take();
     let was_owned = state.owned;
     state.owned = engine.owned();
+    state.cache_phase = engine.cache_phase();
     match engine.status().await {
         Ok(service) => {
             if previous.as_ref() != Some(&service) {
@@ -84,6 +87,7 @@ pub async fn run(
     mut store: Store,
     mut engine: GoEngine,
     recovery: std::io::Result<bool>,
+    profiles: std::path::PathBuf,
     mut input: mpsc::UnboundedReceiver<Command>,
     output: watch::Sender<Snapshot>,
 ) {
@@ -101,6 +105,7 @@ pub async fn run(
     }
     state.proxy = engine.proxy_state();
     let mut recent = JoinSet::<Result<engine_go::Recent, Error>>::new();
+    let mut checks = JoinSet::new();
     let mut scan_timer = tokio::time::interval(Duration::from_secs(4));
     scan_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut jobs = JoinSet::<Result<Update, Error>>::new();
@@ -113,6 +118,11 @@ pub async fn run(
         let command = tokio::select! {
             biased;
             cmd = input.recv() => cmd.unwrap_or(Command::Quit),
+            Some(result) = checks.join_next() => {
+                state.cache_access = result.unwrap_or(CacheAccess::Failed);
+                output.send_replace(state.clone());
+                continue;
+            }
             _ = check_timer.tick() => {
                 if !jobs.is_empty() || !store.check_due()
                     || last_attempt.is_some_and(|at: Instant| at.elapsed() < Duration::from_secs(86400)) {
@@ -167,6 +177,7 @@ pub async fn run(
         if !matches!(
             command,
             Command::Refresh
+                | Command::CheckCache
                 | Command::Discover
                 | Command::ReadRecent
                 | Command::CheckUpdate
@@ -178,6 +189,15 @@ pub async fn run(
             output.send_replace(state.clone());
         }
         let result = match command {
+            Command::CheckCache => {
+                if checks.is_empty() {
+                    let path = profiles.clone();
+                    state.cache_access = CacheAccess::Checking;
+                    output.send_replace(state.clone());
+                    checks.spawn_blocking(move || engine_go::probe_cache(&path));
+                }
+                continue;
+            }
             Command::Discover => {
                 if state.service.is_some() {
                     match engine.discover().await {
@@ -249,6 +269,14 @@ pub async fn run(
             }
             Command::Start(_) if state.engine.installed.is_none() => {
                 Err(Error::Rejected("请先下载或导入引擎".into()))
+            }
+            Command::Start(StartMode::Configured)
+                if matches!(
+                    state.cache_access,
+                    CacheAccess::Unchecked | CacheAccess::Checking
+                ) =>
+            {
+                Err(Error::Rejected("请先完成微信缓存权限检测".into()))
             }
             Command::Query(query) => {
                 state.query = query;

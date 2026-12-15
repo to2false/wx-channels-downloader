@@ -8,6 +8,10 @@ export WX_ENGINE_TEST_PORT=$((49152 + RANDOM % 16384))
 test_home=$(mktemp -d "$PWD/target/nsh-home.XXXXXXXX")
 data="$test_home/Library/Application Support/com.to2false.channelsdownloader"
 mkdir -p "$data" "$test_home/Downloads"
+profiles="$test_home/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles"
+mkdir -p "$profiles"
+trap 'chmod 700 "$profiles"' EXIT
+chmod 000 "$profiles"
 cat > "$data/config.yaml" <<YAML
 api:
   hostname: 127.0.0.1

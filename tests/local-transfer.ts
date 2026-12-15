@@ -1,6 +1,6 @@
-import { open, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 
-test("通过界面在线安装引擎、启动无代理服务并完成本地文件下载", async () => {
+test("在线安装引擎、检测微信缓存访问被拒绝后通过无代理服务完成下载", async () => {
   const app = await open("..", { platform: "macos", width: 980, height: 650 });
   await app.press("管理下载服务");
   await app.waitFor("下载并安装", { timeout: 25000 });
@@ -11,10 +11,22 @@ test("通过界面在线安装引擎、启动无代理服务并完成本地文�
   await app.press("取消");
   await app.press("已开启");
   await app.waitFor("已关闭");
+  await app.waitFor("检测微信缓存权限");
+  expect(app.texts()).toContain("微信缓存 · 未检测");
+  expect(app.texts()).not.toContain("同意并启动微信模式");
+  await app.press("检测微信缓存权限");
+  await app.waitFor("微信缓存 · 访问被拒绝");
+  await app.waitFor("复制重置命令");
+  expect(app.texts()).toContain("系统设置 → 隐私与安全 → 文件和文件夹 → 视频号下载器");
+  expect(app.texts()).toContain("仍然启动微信模式");
+  await app.press("重新检测");
+  await app.waitFor("微信缓存 · 访问被拒绝");
+  expect(app.texts()).toContain("未接管");
   await app.waitFor("仅启动下载服务");
   await app.press("仅启动下载服务");
   await app.waitFor("停止本地引擎", { timeout: 10000 });
   await app.waitFor("本地引擎运行中");
+  expect(app.texts()).not.toContain("复制重置命令");
   await app.press("全部任务");
   await app.waitFor("暂无任务");
   await app.press("＋ 新建任务");

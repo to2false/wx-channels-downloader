@@ -102,7 +102,7 @@ fn connection(ui: Ui) -> View {
         "尚未连接下载引擎"
     } else if linked {
         "视频号页面已连接"
-    } else if state.service.is_some_and(|s| s.proxy) {
+    } else if state.service.as_ref().is_some_and(|s| s.proxy) {
         "等待视频号页面连接"
     } else {
         "仅下载模式 · 显示已有记录"
@@ -133,6 +133,21 @@ fn connection(ui: Ui) -> View {
         }));
     }
     group = group.child(line);
+    if let Some(message) = cache::guidance(&state) {
+        let done = state.cache_phase == Some(channels_core::CachePhase::Complete);
+        let mut row = view().flex_row().items_center().gap_2().child(
+            text(message)
+                .flex_1()
+                .text_color(if done { GREEN } else { ACCENT })
+                .text_size(px(13.)),
+        );
+        if !done && linked {
+            row = row.child(button("查看缓存状态", false, move || {
+                ui.go(Screen::Service)
+            }));
+        }
+        group = group.child(row);
+    }
     if let Some(warning) = state.discovery.warning {
         group = group.child(text(warning).text_color(ACCENT).text_size(px(13.)));
     }

@@ -3,7 +3,7 @@ use channels_core::{Discovery, Video};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Read, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 #[derive(Deserialize)]
 struct Connection {
@@ -175,18 +175,10 @@ impl GoEngine {
         if videos.is_empty()
             && self.child.is_some()
             && self.mode == Some(super::StartMode::Configured)
+            && self.log.no_details
         {
-            let mut log = String::new();
-            if let Ok(file) = std::fs::File::open(self.dir.join("engine.log")) {
-                let _ = file.take(65536).read_to_string(&mut log);
-                if log.contains("没有捕获到视频详情") {
-                    warning = Some(
-                        "引擎未获取到视频详情，请切换到另一条普通视频或读取微信最近播放。".into(),
-                    );
-                } else if log.contains("微信 LiteApp SDK 缓存处理未完成") {
-                    warning = Some("微信 LiteApp 缓存处理未完成，部分视频可能无法识别。".into());
-                }
-            }
+            warning =
+                Some("引擎未获取到视频详情，请切换到另一条普通视频或读取微信最近播放。".into());
         }
         if connection.is_err() {
             warning = Some("无法检测微信页面连接，请刷新重试。".into())
