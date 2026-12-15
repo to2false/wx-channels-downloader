@@ -4,7 +4,7 @@ mod discovery;
 mod tasks;
 mod updates;
 
-use channels_core::{Command, Filter, ProxyState, Query, Snapshot, StartMode};
+use channels_core::{ClearFinished, Command, Filter, ProxyState, Query, Snapshot, StartMode};
 use nsh_core::{
     element::{ImageSrc, desktop as desk},
     prelude::*,
@@ -37,6 +37,7 @@ struct Ui {
     dir: Stored<PathBuf>,
     port: u16,
     adding: Signal<bool>,
+    clearing: Signal<Option<ClearFinished>>,
     selected: Signal<Vec<String>>,
     draft: Signal<String>,
     alert: Signal<String>,
@@ -45,10 +46,14 @@ struct Ui {
 
 impl Ui {
     fn dispatch(self, cmd: Command) {
+        if matches!(cmd, Command::Query(_)) {
+            self.clearing.set(None);
+        }
         if matches!(
             cmd,
             Command::Create(_)
                 | Command::Apply(..)
+                | Command::ClearFinished(_)
                 | Command::DownloadVideos(_)
                 | Command::Start(_)
                 | Command::Stop
@@ -69,6 +74,7 @@ impl Ui {
 
     fn go(self, screen: Screen) {
         self.confirm.set(None);
+        self.clearing.set(None);
         self.screen.set(screen);
         self.adding.set(false);
         if screen == Screen::Discovery {
@@ -147,6 +153,7 @@ pub fn window(
         dir: stored(dir),
         port,
         adding: signal(false),
+        clearing: signal(None),
         selected: signal(Vec::new()),
         draft: signal(String::new()),
         alert: signal(String::new()),
@@ -163,6 +170,9 @@ pub fn window(
                 ui.draft.set(String::new());
                 ui.adding.set(false);
                 ui.screen.set(Screen::Tasks(Filter::All));
+            }
+            if next.service.is_none() {
+                ui.clearing.set(None);
             }
             if !ui.selected.with(Vec::is_empty) && ui.state.with(|s| s.discovery != next.discovery)
             {

@@ -3,7 +3,10 @@ use channels_core::{Discovery, Video};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 struct Connection {
@@ -121,7 +124,7 @@ impl Recent {
 pub(super) struct Catalog {
     items: Vec<Item>,
     recent: Vec<Item>,
-    submitted: HashSet<String>,
+    pub(super) submitted: HashMap<String, u64>,
 }
 
 #[derive(Deserialize)]
@@ -167,10 +170,10 @@ impl GoEngine {
                 continue;
             }
             let mut video = item.video.clone();
-            video.submitted = self.catalog.submitted.contains(&video.id);
+            video.submitted = self.catalog.submitted.contains_key(&video.id);
             videos.push(video);
         }
-        self.catalog.submitted.retain(|id| seen.contains(id));
+        self.catalog.submitted.retain(|id, _| seen.contains(id));
         let mut warning = None;
         if videos.is_empty()
             && self.child.is_some()
@@ -208,7 +211,7 @@ impl GoEngine {
         let mut selected = Vec::new();
         let mut objects = Vec::new();
         for id in ids {
-            if selected.contains(&id) || self.catalog.submitted.contains(id) {
+            if selected.contains(&id) || self.catalog.submitted.contains_key(id) {
                 continue;
             }
             let item = self
@@ -238,16 +241,16 @@ impl GoEngine {
         }
         let (mut added, mut skipped, mut failed) = (0, 0, 0);
         for (id, task) in selected.into_iter().zip(result.tasks) {
-            if task.code != 0 || task.data["id"].as_u64().is_none() {
+            let Some(task_id) = task.data["id"].as_u64().filter(|_| task.code == 0) else {
                 failed += 1;
                 continue;
-            }
+            };
             if task.data["skipped"] == true {
                 skipped += 1
             } else {
                 added += 1
             }
-            self.catalog.submitted.insert(id.clone());
+            self.catalog.submitted.insert(id.clone(), task_id);
         }
         let mut result = format!("新增 {added} 项，跳过已有任务 {skipped} 项");
         if failed > 0 {

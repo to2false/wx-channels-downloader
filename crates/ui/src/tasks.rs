@@ -107,7 +107,7 @@ fn row(ui: Ui, task: ReadSignal<Task>) -> View {
                 ),
         )
         .child(dynamic(move || {
-            let mut actions = view();
+            let mut actions = view().flex_row().gap_2();
             let t = task.get();
             if let Some(action) = t.status.action() {
                 let label = match action {
@@ -119,20 +119,71 @@ fn row(ui: Ui, task: ReadSignal<Task>) -> View {
                 actions = actions.child(button(label, false, move || {
                     ui.dispatch(Command::Apply(t.id, action))
                 }));
-            } else if t.status == Status::Finished
-                && let Some(file) = t.file
-            {
-                actions = actions.child(button("显示文件", false, move || {
-                    let path = file.clone();
-                    spawn(async move {
-                        if let Err(error) = reveal_path(path).await {
-                            ui.alert.set(error);
-                        }
-                    });
+            } else if t.status == Status::Finished {
+                if let Some(file) = t.file {
+                    actions = actions.child(button("显示文件", false, move || {
+                        let path = file.clone();
+                        spawn(async move {
+                            if let Err(error) = reveal_path(path).await {
+                                ui.alert.set(error);
+                            }
+                        });
+                    }));
+                }
+                actions = actions.child(button("移除记录", false, move || {
+                    ui.adding.set(false);
+                    ui.clearing.set(Some(ClearFinished::One(t.id)));
                 }));
             }
             actions
         }))
+}
+
+fn clear_confirmation(ui: Ui) -> View {
+    let Some(target) = ui.clearing.get() else {
+        return view();
+    };
+    let question = match target {
+        ClearFinished::One(id) => {
+            let Some(name) = ui.state.with(|s| {
+                s.page
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id && t.status == Status::Finished)
+                    .map(|t| t.name.clone())
+            }) else {
+                return view();
+            };
+            format!("移除「{name}」的完成记录？")
+        }
+        ClearFinished::All(count) => format!("清理全部 {count} 条已完成记录？"),
+    };
+    view()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(SIDE)
+        .child(
+            text(question)
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(14.)),
+        )
+        .child(
+            text("仅移除任务记录，已下载的文件会保留。")
+                .text_size(px(13.))
+                .text_color(MUTED),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(button("取消", false, move || ui.clearing.set(None)))
+                .child(button("确认清理", true, move || {
+                    ui.clearing.set(None);
+                    ui.dispatch(Command::ClearFinished(target));
+                })),
+        )
 }
 
 fn add_task(ui: Ui) -> View {
@@ -202,13 +253,29 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                         },
                     ));
                     if online() {
+                        if filter == Filter::Finished
+                            && let Some(count) = ui.state.with(|s| {
+                                (s.query.filter == filter && s.page.total > 0 && !s.busy)
+                                    .then_some(s.page.total)
+                            })
+                        {
+                            buttons = buttons.child(button("清理已完成", false, move || {
+                                ui.adding.set(false);
+                                ui.clearing.set(Some(ClearFinished::All(count)));
+                            }));
+                        }
                         buttons = buttons.child(button("＋ 新建任务", true, move || {
+                            ui.clearing.set(None);
                             ui.adding.set(true)
                         }));
                     }
                     buttons
                 })),
         )
+        .child(when(
+            move || ui.clearing.get().is_some() && online(),
+            move || dynamic(move || clear_confirmation(ui)),
+        ))
         .child(when(
             move || ui.adding.get() && online(),
             move || add_task(ui),

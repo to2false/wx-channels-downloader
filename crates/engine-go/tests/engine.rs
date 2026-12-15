@@ -1,4 +1,6 @@
-use channels_core::{Action, DownloadEngine, Filter, Query, StartMode, Status};
+use channels_core::{
+    Action, ClearFinished, DownloadEngine, Filter, PAGE_SIZE, Query, StartMode, Status,
+};
 use engine_go::{GoEngine, updates::Store};
 use std::{fs, net::TcpListener, path::PathBuf};
 
@@ -56,6 +58,7 @@ download:
     assert_eq!(page.total, 1);
     assert_eq!(page.tasks[0].name, "test.mp4");
     assert_eq!(page.tasks[0].status, Status::Waiting);
+    let waiting_id = page.tasks[0].id;
     let completed = Query {
         filter: Filter::Finished,
         page: 1,
@@ -151,6 +154,63 @@ download:
     assert!(owner.download_videos(&["unknown".into()]).await.is_err());
     assert_eq!(owner.tasks(Query::default()).await.unwrap().total, 2);
     ws.close(None).await.unwrap();
+    assert!(
+        owner
+            .clear_finished(ClearFinished::One(waiting_id))
+            .await
+            .is_err()
+    );
+    assert!(owner.clear_finished(ClearFinished::All(2)).await.is_err());
+    // A full page plus the existing completed download must be cleared without skipping page two.
+    let objects: Vec<_> = (0..PAGE_SIZE)
+        .map(|i| {
+            json!({
+                "url":format!("http://127.0.0.1:{port}/api/status?sample={i}"),
+                "filename":format!("sample-{i}.json"), "auto_start":true
+            })
+        })
+        .collect();
+    let batch: Value = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!(
+            "http://127.0.0.1:{port}/api/v1/download_task/create_by_url"
+        ))
+        .json(&json!({"objects":objects}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        batch["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["success"] == true),
+        "{batch}"
+    );
+    let count = PAGE_SIZE + 1;
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        while owner.tasks(completed).await.unwrap().total != count {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        owner
+            .clear_finished(ClearFinished::All(count))
+            .await
+            .unwrap(),
+        count
+    );
+    let remaining = owner.tasks(Query::default()).await.unwrap();
+    assert_eq!(remaining.total, 1);
+    assert_eq!(remaining.tasks[0].status, Status::Waiting);
+    assert!(file.exists());
     owner.stop().await.unwrap();
 }
 

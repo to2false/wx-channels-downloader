@@ -52,6 +52,22 @@ struct Outcome {
 }
 
 impl Batch {
+    pub fn cleared_ids(self, ids: &[u64]) -> Result<Vec<u64>, Error> {
+        if self.results.len() != ids.len() {
+            return Err(Error::Invalid);
+        }
+        let mut cleared = Vec::new();
+        for (item, &id) in self.results.into_iter().zip(ids) {
+            if item.task_id != Some(id) {
+                return Err(Error::Invalid);
+            }
+            if item.success {
+                cleared.push(id);
+            }
+        }
+        Ok(cleared)
+    }
+
     pub fn check(self, expected: Option<u64>) -> Result<(), Error> {
         let [item] = self.results.as_slice() else {
             return Err(Error::Invalid);
@@ -76,7 +92,7 @@ pub struct Records {
 }
 
 #[derive(Deserialize)]
-struct Record {
+pub struct Record {
     id: std::num::NonZeroU64,
     name: String,
     status: i32,
@@ -107,40 +123,44 @@ impl From<Records> for Page {
             .list
             .unwrap_or_default()
             .into_iter()
-            .map(|r| {
-                let status = match r.status {
-                    0 => Status::Waiting,
-                    1 => Status::Preparing,
-                    2 => Status::Downloading,
-                    3 => Status::Paused,
-                    4 => Status::Merging,
-                    5 => Status::Finished,
-                    6 => Status::Failed,
-                    7 => Status::Cancelled,
-                    _ => Status::Unknown,
-                };
-                Task {
-                    id: r.id.get(),
-                    name: r.name,
-                    status,
-                    size: r.size.max(0) as u64,
-                    downloaded: r.downloaded.max(0) as u64,
-                    speed: r.speed.max(0) as u64,
-                    progress: r.progress.clamp(0., 100.),
-                    error: r.error,
-                    file: r
-                        .files
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|f| f.file_path)
-                        .find(|p| p.is_absolute()),
-                }
-            })
+            .map(Task::from)
             .collect();
         Page {
             tasks,
             counts,
             total: records.total,
+        }
+    }
+}
+
+impl From<Record> for Task {
+    fn from(r: Record) -> Task {
+        let status = match r.status {
+            0 => Status::Waiting,
+            1 => Status::Preparing,
+            2 => Status::Downloading,
+            3 => Status::Paused,
+            4 => Status::Merging,
+            5 => Status::Finished,
+            6 => Status::Failed,
+            7 => Status::Cancelled,
+            _ => Status::Unknown,
+        };
+        Task {
+            id: r.id.get(),
+            name: r.name,
+            status,
+            size: r.size.max(0) as u64,
+            downloaded: r.downloaded.max(0) as u64,
+            speed: r.speed.max(0) as u64,
+            progress: r.progress.clamp(0., 100.),
+            error: r.error,
+            file: r
+                .files
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.file_path)
+                .find(|p| p.is_absolute()),
         }
     }
 }

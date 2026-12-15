@@ -23,6 +23,13 @@ pub enum Action {
     Retry,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearFinished {
+    One(u64),
+    /// Number of completed records shown at confirmation.
+    All(usize),
+}
+
 impl Status {
     pub fn action(self) -> Option<Action> {
         match self {
@@ -101,6 +108,10 @@ pub trait DownloadEngine {
     fn tasks(&self, query: Query) -> impl Future<Output = Result<Page, Self::Error>>;
     fn create(&self, url: &str) -> impl Future<Output = Result<(), Self::Error>>;
     fn apply(&self, id: u64, action: Action) -> impl Future<Output = Result<(), Self::Error>>;
+    fn clear_finished(
+        &mut self,
+        target: ClearFinished,
+    ) -> impl Future<Output = Result<usize, Self::Error>>;
     fn owned(&mut self) -> bool;
     fn changed(&mut self) -> impl Future<Output = ()>;
 }
@@ -184,6 +195,7 @@ pub enum Command {
     Query(Query),
     Create(String),
     Apply(u64, Action),
+    ClearFinished(ClearFinished),
     Quit,
 }
 

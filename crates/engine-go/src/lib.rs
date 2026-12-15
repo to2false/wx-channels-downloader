@@ -7,7 +7,10 @@ pub mod updates;
 mod wire;
 pub use network::runtime_config;
 
-use channels_core::{Action, DownloadEngine, Filter, PAGE_SIZE, Page, Query, Service, StartMode};
+use channels_core::{
+    Action, ClearFinished, DownloadEngine, Filter, PAGE_SIZE, Page, Query, Service, StartMode,
+    Status, Task,
+};
 use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use std::{
@@ -236,6 +239,66 @@ impl DownloadEngine for GoEngine {
         )
         .await?;
         batch.check(Some(id))
+    }
+
+    async fn clear_finished(&mut self, target: ClearFinished) -> Result<usize, Error> {
+        let changed = || Error::Rejected("已完成记录已变化，请刷新后重新确认".into());
+        let base = format!("{}/v1/download_task", self.base);
+        // Collect all pages before clearing. Deleting a page shifts the remaining records.
+        let mut ids = Vec::new();
+        match target {
+            ClearFinished::One(id) => {
+                let record: wire::Record =
+                    wire::request(self.client.get(format!("{base}/list?task_id={id}"))).await?;
+                let task = Task::from(record);
+                if task.id != id || task.status != Status::Finished {
+                    return Err(changed());
+                }
+                ids.push(id);
+            }
+            ClearFinished::All(count) => {
+                for page in 1..=count.div_ceil(PAGE_SIZE) {
+                    let records = self
+                        .tasks(Query {
+                            filter: Filter::Finished,
+                            page,
+                        })
+                        .await?;
+                    if records.total != count
+                        || records.tasks.iter().any(|t| t.status != Status::Finished)
+                    {
+                        return Err(changed());
+                    }
+                    ids.extend(records.tasks.into_iter().map(|t| t.id));
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() || ids.len() != count {
+                    return Err(changed());
+                }
+            }
+        }
+        let mut cleared = 0;
+        for chunk in ids.chunks(PAGE_SIZE) {
+            let result: wire::Batch = wire::request(
+                self.client
+                    .post(format!("{base}/clear"))
+                    .json(&serde_json::json!({"task_ids":chunk, "delete_files":false})),
+            )
+            .await?;
+            let removed = result.cleared_ids(chunk)?;
+            self.catalog
+                .submitted
+                .retain(|_, task_id| !removed.contains(task_id));
+            cleared += removed.len();
+        }
+        if cleared != ids.len() {
+            return Err(Error::Rejected(format!(
+                "已清理 {cleared} 条记录，另有 {} 条未清理，请刷新后重试",
+                ids.len() - cleared
+            )));
+        }
+        Ok(cleared)
     }
 
     // Events invalidate the current page. A periodic refresh also covers lost connections.

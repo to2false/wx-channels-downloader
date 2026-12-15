@@ -332,6 +332,16 @@ pub async fn run(
             Command::Apply(id, action) => engine.apply(id, action).await.map(|_| {
                 record(&mut state, format!("已提交任务 #{id} 的操作"));
             }),
+            Command::ClearFinished(target) => {
+                let result = engine.clear_finished(target).await;
+                scan_timer.reset_immediately();
+                result.map(|count| {
+                    record(
+                        &mut state,
+                        format!("已清理 {count} 条已完成记录，下载文件已保留"),
+                    );
+                })
+            }
         };
         if let Err(err) = result {
             record(&mut state, err.to_string());
