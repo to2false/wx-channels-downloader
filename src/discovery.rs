@@ -1,43 +1,24 @@
-mod chromium;
+mod receiver;
+mod service;
+pub use receiver::Receiver;
+pub use service::Service;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests;
 
-use channels_core::{CacheAccess, Video, VideoSource};
+use channels_core::{Video, VideoSource};
 use serde_json::Value;
-use std::{
-    collections::HashSet,
-    fs,
-    io::{self, Read},
-    path::{Path, PathBuf},
-};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use url::Url;
 
-const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 200;
 
-pub fn wechat_profiles(home: &Path) -> PathBuf {
-    home.join(
-        "Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles",
-    )
-}
-
-fn access_error(e: io::Error) -> CacheAccess {
-    match e.kind() {
-        io::ErrorKind::NotFound => CacheAccess::Missing,
-        io::ErrorKind::PermissionDenied => CacheAccess::Denied,
-        _ => CacheAccess::Failed,
-    }
-}
-
-pub fn probe(path: &Path) -> CacheAccess {
-    match fs::read_dir(path) {
-        Ok(_) => CacheAccess::Readable,
-        Err(e) => access_error(e),
-    }
-}
-
+#[derive(Clone)]
 struct Item {
     video: Video,
+    nonce: Option<String>,
     media: Option<(Url, Option<u64>)>,
 }
 
@@ -63,40 +44,39 @@ fn media(value: &Value) -> Option<(Url, Option<u64>)> {
     Some((url, key.filter(|k| *k != 0)))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Catalog {
     items: Vec<Item>,
-    direct: Vec<Url>,
 }
 
 impl Catalog {
-    fn add_direct_media(&mut self) {
-        use sha2::{Digest, Sha256};
-        let mut known: HashSet<Url> = self
-            .items
-            .iter()
-            .filter_map(|item| item.media.as_ref().map(|(url, _)| url.clone()))
-            .collect();
-        for url in self.direct.drain(..) {
-            if self.items.len() >= MAX_ITEMS {
-                break;
-            }
-            if !known.insert(url.clone()) {
-                continue;
-            }
-            // Stable local identity without copying query parameters into task names.
-            let digest = format!("{:x}", Sha256::digest(url.as_str().as_bytes()));
-            self.items.push(Item {
+    pub fn add_mp4(&mut self, raw: &str, size: Option<u64>) {
+        let Ok(url) = Url::parse(raw) else { return };
+        let digest = format!("{:x}", Sha256::digest(url.as_str()));
+        let id = format!("mp4-{digest}");
+        if self.items.iter().any(|v| v.video.id == id) {
+            return;
+        }
+        let mut title = format!("视频号视频 {}", &digest[..8]);
+        if let Some(bytes) = size {
+            title.push_str(&format!(" · {:.1} MB", bytes as f64 / 1_000_000.0));
+        }
+        self.items.insert(
+            0,
+            Item {
                 video: Video {
-                    id: format!("media-{digest}"),
-                    title: format!("缓存视频 {}", &digest[..8]),
+                    id,
+                    title,
                     author: String::new(),
                     available: true,
                     submitted: false,
+                    can_resolve: false,
                 },
                 media: Some((url, None)),
-            });
-        }
+                nonce: None,
+            },
+        );
+        self.items.truncate(MAX_ITEMS);
     }
 
     fn parse(&mut self, node: &Value) {
@@ -109,7 +89,13 @@ impl Catalog {
             }
             return;
         }
-        if !node.is_object() || node["errCode"].as_i64().is_some_and(|c| c != 0) {
+        if !node.is_object()
+            || node["platform"]
+                .as_str()
+                .is_some_and(|name| name != "wxchannels")
+            || node["errCode"].as_i64().is_some_and(|c| c != 0)
+            || node["code"].as_i64().is_some_and(|c| c != 0)
+        {
             return;
         }
         let desc = &node["objectDesc"];
@@ -149,6 +135,10 @@ impl Catalog {
                 .take(240)
                 .collect()
         };
+        let nonce = node["objectNonceId"]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.len() <= 128)
+            .map(str::to_owned);
         let item = Item {
             video: Video {
                 id,
@@ -156,7 +146,9 @@ impl Catalog {
                 author: short(&node["contact"]["nickname"]),
                 available: media.is_some(),
                 submitted: false,
+                can_resolve: media.is_none() && nonce.is_some(),
             },
+            nonce,
             media,
         };
         if let Some(previous) = self
@@ -172,20 +164,26 @@ impl Catalog {
         }
     }
 
-    fn ingest(&mut self, body: &[u8]) {
-        let json = if body.starts_with(&[0x1f, 0x8b]) {
-            decoded(flate2::read::GzDecoder::new(body))
-        } else if matches!(
-            body.iter().find(|b| !b.is_ascii_whitespace()),
-            Some(b'{' | b'[')
-        ) {
-            parse_body(body)
-        } else {
-            decoded(brotli_decompressor::Decompressor::new(body, 4096))
-        };
-        if let Some(node) = json {
-            self.parse(&node)
+    // A fresh URL replaces an expired one. A partial visit must not hide a playable record.
+    pub fn merge(&mut self, mut batch: Catalog) {
+        for old in self.items.drain(..) {
+            if let Some(current) = batch.items.iter_mut().find(|v| v.video.id == old.video.id) {
+                if current.media.is_none() && old.media.is_some() {
+                    *current = old;
+                }
+            } else if batch.items.len() < MAX_ITEMS {
+                batch.items.push(old);
+            }
         }
+        *self = batch;
+    }
+
+    pub fn detail_nonce(&self, id: &str) -> Option<String> {
+        self.items
+            .iter()
+            .find(|v| v.video.id == id && v.video.can_resolve)?
+            .nonce
+            .clone()
     }
 
     pub fn videos(&self) -> Vec<Video> {
@@ -200,6 +198,7 @@ impl Catalog {
                 let Some(Item {
                     video,
                     media: Some((url, key)),
+                    ..
                 }) = self.items.iter().find(|item| &item.video.id == id)
                 else {
                     return Err("所选视频缺少有效的播放信息，请重新播放并刷新".into());
@@ -213,28 +212,4 @@ impl Catalog {
             })
             .collect()
     }
-}
-
-// The response body in a Simple Cache entry is followed by Chromium metadata.
-fn parse_body(bytes: &[u8]) -> Option<Value> {
-    serde_json::Deserializer::from_slice(bytes)
-        .into_iter()
-        .next()?
-        .ok()
-}
-
-fn decoded(input: impl Read) -> Option<Value> {
-    let mut bytes = Vec::new();
-    input
-        .take(MAX_BODY as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_BODY {
-        return None;
-    }
-    parse_body(&bytes)
-}
-
-pub fn scan(profiles: &Path) -> Result<Catalog, CacheAccess> {
-    chromium::scan(profiles).map_err(access_error)
 }

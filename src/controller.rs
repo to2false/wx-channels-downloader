@@ -1,9 +1,9 @@
 use crate::{
-    discovery::{self, Catalog},
+    discovery::{Catalog, Receiver, Service},
     downloads::Queue,
 };
-use channels_core::{CacheAccess, Command, PAGE_SIZE, ProxyState, Query, Snapshot};
-use proxy_manager::{Forwarder, Guard, Mac};
+use channels_core::{Command, PAGE_SIZE, ProxyState, Query, Snapshot, Source};
+use proxy_manager::{Activity, Forwarder, Guard, Mac};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -52,6 +52,14 @@ async fn restore(session: &mut Option<Session>, dir: &Path) -> io::Result<bool> 
     Ok(stopped? || recovered)
 }
 
+fn proxy_status(dir: &Path) -> ProxyState {
+    if proxy_manager::pending(dir) {
+        ProxyState::Pending
+    } else {
+        ProxyState::Inactive
+    }
+}
+
 fn publish(state: &mut Snapshot, queue: &Result<Queue, String>, output: &watch::Sender<Snapshot>) {
     if let Ok(queue) = queue {
         state.page = queue.page(state.query);
@@ -73,27 +81,35 @@ fn report(state: &mut Snapshot, error: String) {
     state.notice = Some(error);
 }
 
-fn read_records(
-    scans: &mut JoinSet<Result<Catalog, CacheAccess>>,
-    profiles: &Path,
-    state: &mut Snapshot,
-) {
-    if !scans.is_empty() {
-        return;
+enum Update {
+    History(Catalog, bool),
+    Recent(Catalog),
+    Detail(Catalog),
+}
+
+type Requests = JoinSet<Result<Update, &'static str>>;
+
+fn refresh_service(requests: &mut Requests, service: &Service) {
+    if requests.is_empty() {
+        let service = service.clone();
+        requests.spawn(async move {
+            service
+                .history()
+                .await
+                .map(|(videos, page)| Update::History(videos, page))
+        });
     }
-    state.scanning = true;
-    let profiles = profiles.to_owned();
-    scans.spawn_blocking(move || discovery::scan(&profiles));
 }
 
 pub async fn run(
     dir: PathBuf,
-    profiles: PathBuf,
+    port: u16,
     dest: PathBuf,
     mut input: mpsc::UnboundedReceiver<Command>,
     output: watch::Sender<Snapshot>,
 ) {
     let mut state = Snapshot::default();
+    state.discovery.port = port;
     let mut session: Option<Session> = None;
     match proxy_manager::recover(&Mac, &dir) {
         Ok(true) => record(&mut state, "已恢复上次退出时遗留的代理设置"),
@@ -112,8 +128,10 @@ pub async fn run(
         Err(e) => report(&mut state, e.clone()),
     }
     let mut catalog = Catalog::default();
-    let mut scans = JoinSet::new();
-    let mut checks = JoinSet::new();
+    let mut receiver: Option<Receiver> = None;
+    let mut service: Option<Service> = None;
+    let mut requests = Requests::new();
+    let mut recent = Catalog::default();
     let mut progress = interval(Duration::from_millis(250));
     let mut guard_check = interval(Duration::from_secs(1));
     let mut refresh = interval(Duration::from_secs(5));
@@ -121,6 +139,7 @@ pub async fn run(
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     }
     let mut scheduled = false;
+    let mut reading_page = false;
     loop {
         state.busy = false;
         publish(&mut state, &queue, &output);
@@ -132,54 +151,83 @@ pub async fn run(
                 }
                 continue;
             }
-            Some(result) = checks.join_next() => {
-                state.cache_access = result.unwrap_or(CacheAccess::Failed);
-                if session.is_none() || state.cache_access == CacheAccess::Readable {
+            received = async { receiver.as_mut().unwrap().recv().await }, if receiver.is_some() => {
+                if let Some(batch) = received {
+                    catalog.merge(batch);
+                    state.discovery.videos = catalog.videos();
+                    state.discovery_result = None;
                     continue;
                 }
-                record(&mut state, "缓存不可读，正在停止微信模式");
-                Command::RestoreNetwork
+                record(&mut state, "本机视频接收服务已中断");
+                Command::StopDiscovery
             }
-            Some(result) = scans.join_next() => {
+            Some(result) = requests.join_next() => {
                 state.scanning = false;
-                match result.unwrap_or(Err(CacheAccess::Failed)) {
-                    Ok(found) => {
-                        state.cache_access = CacheAccess::Readable;
-                        catalog = found;
-                        state.discovery.scanned = true;
+                match result.unwrap_or(Err("数据服务读取中断")) {
+                    Ok(Update::History(mut batch, page)) => {
+                        state.discovery.source = Source::Local { page };
+                        batch.merge(recent.clone());
+                        catalog = batch;
                         state.discovery.videos = catalog.videos();
-                        continue;
                     }
-                    Err(access) => {
-                        state.cache_access = access;
-                        state.discovery.scanned = false;
-                        catalog = Catalog::default();
-                        state.discovery.videos.clear();
-                        state.discovery_result = Some("无法读取微信缓存，请在服务管理中重新检测权限".into());
-                        if session.is_none() {
-                            continue;
+                    Ok(Update::Detail(batch)) => {
+                        recent.merge(batch.clone());
+                        catalog.merge(batch);
+                        state.discovery.videos = catalog.videos();
+                        state.discovery_result = Some("已取得视频详情，可选择下载".into());
+                    }
+                    Ok(Update::Recent(batch)) => {
+                        let count = batch.videos().len();
+                        recent = batch;
+                        catalog.merge(recent.clone());
+                        state.discovery.videos = catalog.videos();
+                        state.discovery_result = Some(format!("已读取最近播放，共 {count} 条视频"));
+                    }
+                    Err(error) => {
+                        state.discovery_result = Some(error.into());
+                        if !reading_page {
+                            service = None;
+                            recent = Catalog::default();
+                            state.discovery.source = Source::Idle;
+                            catalog = Catalog::default();
+                            state.discovery.videos.clear();
+                            if session.is_some() {
+                                record(&mut state, "数据源连接中断，正在恢复网络");
+                                if let Err(error) = restore(&mut session,&dir).await {
+                                    report(&mut state,error.to_string());
+                                }
+                                state.proxy = proxy_status(&dir);
+                                state.discovery.https_detected = false;
+                                scheduled = false;
+                            }
                         }
-                        record(&mut state, "缓存不可读，正在停止微信模式");
-                        Command::RestoreNetwork
                     }
                 }
+                reading_page = false;
+                continue;
             }
-            activity = async { session.as_mut().unwrap().proxy.activity.changed().await }, if session.is_some() => {
-                if activity.is_err() {
-                    record(&mut state, "本地代理监听已停止，正在恢复网络");
-                    Command::RestoreNetwork
-                } else {
-                    if !state.discovery.detected {
-                        record(&mut state, "已检测到视频号相关连接");
+            activity = async { session.as_mut().unwrap().proxy.activity.recv().await }, if session.is_some() => {
+                if let Some(activity) = activity {
+                    match activity {
+                        Activity::Mp4 {url, size} if state.discovery.source == Source::Proxy => {
+                            catalog.add_mp4(&url, size);
+                            state.discovery.videos = catalog.videos();
+                        }
+                        Activity::Tunnel if !state.discovery.https_detected => {
+                            state.discovery.https_detected = true;
+                            record(&mut state, "检测到视频号相关 HTTPS 连接，已原样转发");
+                        }
+                        _ => {}
                     }
-                    state.discovery.detected = true;
                     // A burst of connections should schedule one scan, never defer it indefinitely.
-                    if !scheduled {
+                    if service.is_some() && !scheduled {
                         refresh.reset_after(Duration::from_millis(750));
                         scheduled = true;
                     }
                     continue;
                 }
+                record(&mut state, "本地代理监听已停止，正在恢复网络");
+                Command::RestoreNetwork
             }
             _ = guard_check.tick(), if session.is_some() => {
                 if session.as_mut().unwrap().guard.exited().is_ok_and(|exited| !exited) {
@@ -188,9 +236,9 @@ pub async fn run(
                 record(&mut state, "代理守护进程已退出，正在检查网络设置");
                 Command::RestoreNetwork
             }
-            _ = refresh.tick(), if session.is_some() && state.cache_access == CacheAccess::Readable => {
+            _ = refresh.tick(), if service.is_some() => {
                 scheduled = false;
-                read_records(&mut scans, &profiles, &mut state);
+                refresh_service(&mut requests,service.as_ref().unwrap());
                 continue;
             }
         };
@@ -201,48 +249,125 @@ pub async fn run(
                 state.query = query;
                 Ok(())
             }
-            Command::CheckCache => {
-                if checks.is_empty() && scans.is_empty() {
-                    let path = profiles.clone();
-                    state.cache_access = CacheAccess::Checking;
-                    checks.spawn_blocking(move || discovery::probe(&path));
-                }
-                continue;
-            }
-            Command::Discover => {
-                state.discovery_result = None;
-                if checks.is_empty() {
-                    read_records(&mut scans, &profiles, &mut state);
-                }
-                continue;
-            }
-            Command::EnableProxy => {
-                if session.is_some() {
+            Command::Listen => {
+                if state.discovery.source != Source::Idle || service.is_some() {
                     continue;
                 }
-                if state.cache_access != CacheAccess::Readable {
-                    Err("请先检测并允许读取微信缓存".into())
+                match Receiver::bind(port).await {
+                    Ok(listener) => {
+                        state.discovery.port = listener.port;
+                        receiver = Some(listener);
+                        state.discovery.source = Source::Listening;
+                        state.discovery_result = None;
+                        record(&mut state, "已开启本机视频记录接收");
+                        Ok(())
+                    }
+                    Err(_) => Err(format!(
+                        "无法监听 127.0.0.1:{port}，如果已启动本机数据服务，请选择「连接本机服务」"
+                    )),
+                }
+            }
+            Command::Discover => {
+                if !matches!(state.discovery.source, Source::Idle | Source::Local { .. })
+                    || !requests.is_empty()
+                {
+                    continue;
+                }
+                state.discovery_result = None;
+                match Service::new(port) {
+                    Ok(client) => {
+                        state.scanning = true;
+                        refresh_service(&mut requests, &client);
+                        service = Some(client);
+                        refresh.reset();
+                        continue;
+                    }
+                    Err(error) => Err(error.to_owned()),
+                }
+            }
+            Command::ReadDetail(id) => {
+                if !matches!(state.discovery.source, Source::Local { page: true })
+                    || !requests.is_empty()
+                {
+                    continue;
+                }
+                if let (Some(client), Some(nonce)) = (service.clone(), catalog.detail_nonce(&id)) {
+                    state.scanning = true;
+                    state.discovery_result = None;
+                    reading_page = true;
+                    requests
+                        .spawn(async move { client.detail(&id, &nonce).await.map(Update::Detail) });
+                }
+                continue;
+            }
+            Command::ReadRecent => {
+                if !matches!(state.discovery.source, Source::Local { page: true })
+                    || !requests.is_empty()
+                {
+                    continue;
+                }
+                if let Some(service) = service.clone() {
+                    reading_page = true;
+                    state.scanning = true;
+                    state.discovery_result = None;
+                    requests.spawn(async move { service.recent().await.map(Update::Recent) });
+                }
+                continue;
+            }
+            Command::StopDiscovery => {
+                requests.shutdown().await;
+                if let Some(listener) = receiver.take() {
+                    listener.stop().await
+                }
+                service = None;
+                reading_page = false;
+                scheduled = false;
+                state.scanning = false;
+                state.discovery.source = Source::Idle;
+                state.discovery_result = None;
+                catalog = Catalog::default();
+                recent = Catalog::default();
+                state.discovery.videos.clear();
+                record(&mut state, "已断开数据源并清空本次发现记录");
+                if session.is_some() {
+                    let result = restore(&mut session, &dir).await;
+                    state.proxy = proxy_status(&dir);
+                    state.discovery.https_detected = false;
+                    result.map(|_| ()).map_err(|error| error.to_string())
                 } else {
-                    state.busy = true;
-                    output.send_replace(state.clone());
-                    match Session::start(&dir).await {
-                        Ok(active) => {
-                            record(&mut state, "已启动微信模式，退出应用时恢复系统代理");
-                            state.proxy = ProxyState::Active {
-                                service: active.guard.service.clone(),
-                                port: active.proxy.port,
-                            };
-                            session = Some(active);
-                            state.discovery_result = None;
-                            refresh.reset_immediately();
-                            Ok(())
+                    Ok(())
+                }
+            }
+            Command::EnableProxy => {
+                if session.is_some()
+                    || state.scanning
+                    || state.proxy != ProxyState::Inactive
+                    || !matches!(state.discovery.source, Source::Idle | Source::Local { .. })
+                {
+                    continue;
+                }
+                state.busy = true;
+                output.send_replace(state.clone());
+                match Session::start(&dir).await {
+                    Ok(active) => {
+                        if state.discovery.source == Source::Idle {
+                            state.discovery.source = Source::Proxy;
                         }
-                        Err(e) => {
-                            if proxy_manager::pending(&dir) {
-                                state.proxy = ProxyState::Pending;
-                            }
-                            Err(e.to_string())
+                        record(&mut state, "已启动微信模式，退出应用时恢复系统代理");
+                        state.proxy = ProxyState::Active {
+                            service: active.guard.service.clone(),
+                            port: active.proxy.port,
+                        };
+                        session = Some(active);
+                        state.discovery_result = None;
+                        refresh.reset_immediately();
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if proxy_manager::pending(&dir) {
+                            state.proxy = ProxyState::Pending;
                         }
+                        Err(e.to_string())
                     }
                 }
             }
@@ -256,13 +381,15 @@ pub async fn run(
                 } else {
                     restore(&mut session, &dir).await
                 };
-                state.proxy = if proxy_manager::pending(&dir) {
-                    ProxyState::Pending
-                } else {
-                    ProxyState::Inactive
-                };
+                state.proxy = proxy_status(&dir);
                 scheduled = false;
-                state.discovery.detected = false;
+                state.discovery.https_detected = false;
+                if state.discovery.source == Source::Proxy {
+                    state.discovery.source = Source::Idle;
+                    state.discovery_result = None;
+                    state.discovery.videos.clear();
+                    catalog = Catalog::default();
+                }
                 if let Ok(true) = restored {
                     record(&mut state, "已恢复系统代理");
                 }
@@ -283,8 +410,10 @@ pub async fn run(
                         report(&mut state, e.to_string());
                         continue;
                     }
-                    checks.shutdown().await;
-                    scans.shutdown().await;
+                    requests.shutdown().await;
+                    if let Some(listener) = receiver.take() {
+                        listener.stop().await
+                    }
                     state.quit = true;
                     output.send_replace(state);
                     return;

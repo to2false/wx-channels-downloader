@@ -25,9 +25,8 @@ publish.workspace = true
 [dependencies]
 rand_isaac = "0.3"
 rand_core = "0.6"
+sha2 = "0.10"
 url = "2"
-flate2 = "1"
-brotli-decompressor = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -35,11 +34,12 @@ thiserror.workspace = true
 channels-core.workspace = true
 channels-http.workspace = true
 reqwest.workspace = true
+hyper = { version = "1", features = ["http1","server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 channels-ui.workspace = true
 serde_yaml_ng = "0.10"
 proxy-manager = { path = "crates/proxy-manager" }
 nsh-core.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
 nsh-platform-macos = { version = "=0.9.0", default-features = false, features = ["svg"] }
-
-sha2 = "0.10"

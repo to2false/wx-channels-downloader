@@ -1,5 +1,5 @@
 mod forward;
-pub use forward::Forwarder;
+pub use forward::{Activity, Forwarder};
 mod guard;
 mod macos;
 pub use guard::{Guard, run_guard, supervise};

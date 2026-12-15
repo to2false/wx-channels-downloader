@@ -8,7 +8,7 @@ use tokio::{
 async fn tunnel_preserves_early_bytes_and_http_forwards_only_origin_headers() {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = origin.local_addr().unwrap();
-    let proxy = Forwarder::bind(0).await.unwrap();
+    let mut proxy = Forwarder::bind(0).await.unwrap();
     let port = proxy.port;
     let mut tunnel = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     tunnel
@@ -43,7 +43,10 @@ async fn tunnel_preserves_early_bytes_and_http_forwards_only_origin_headers() {
     let mut reply = String::new();
     http.read_to_string(&mut reply).await.unwrap();
     assert!(reply.ends_with("\r\n\r\nbody"));
-    assert!(!proxy.activity.has_changed().unwrap());
+    assert!(matches!(
+        proxy.activity.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
     proxy.stop().await;
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 }

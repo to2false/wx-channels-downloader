@@ -3,50 +3,54 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p target
 nsh_bin=${NSH_BIN:-nsh}
-export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-export HOME
-HOME=$(mktemp -d "$PWD/target/nsh-home.XXXXXXXX")
-echo "$HOME" >target/transfer-home.txt
-profiles="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles"
-cache="$profiles/test/Cache/Cache_Data"
-data="$HOME/Library/Application Support/com.to2false.channelsdownloader"
-mkdir -p "$cache" "$HOME/Downloads" "$data" "$HOME/origin"
-echo 'download: {dir: "%UserDownloads%"}' > "$data/config.yaml"
-python3 - "$cache" <<'PY' &
-import gzip, http.server, json, os, pathlib, struct, sys
-root = pathlib.Path.home()/"origin"
+test_root=$(mktemp -d "$PWD/target/nsh-home.XXXXXXXX")
+echo "$test_root" >target/transfer-home.txt
+data="$test_root/Library/Application Support/com.to2false.channelsdownloader"
+mkdir -p "$test_root/Downloads" "$data" "$test_root/origin"
+python3 - "$data" "$test_root/origin" <<'FIXTURE' &
+import http.client, http.server, json, os, pathlib, socket, sys, threading, time
+root = pathlib.Path(sys.argv[2])
 os.chdir(root)
 server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
 origin = "http://127.0.0.1:"+str(server.server_port)
 (root/"sample.mp4").write_bytes(b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00")
 video = {"id":"101","contact":{"nickname":"测试作者"},"objectDesc":{"mediaType":4,"description":"露营日记","media":[{"url":origin+"/sample.mp4"}]}}
 items=[video,video,{"id":"102","objectDesc":{"mediaType":2}},{"id":"103","objectDesc":{"mediaType":4,"media":[]}}]
-body = gzip.compress(json.dumps({"data":{"objects":items}}).encode())
-key = b"1/0/https://channels.weixin.qq.com/feed"
-entry = struct.pack("<QIIII",0xfcfb6d1ba7725c30,5,len(key),0,0)+key+body+bytes(48)
-(pathlib.Path(sys.argv[1])/"0123456789abcdef_0").write_bytes(entry)
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1",0))
+    port = sock.getsockname()[1]
+pathlib.Path(sys.argv[1],"config.yaml").write_text(f"api:\n  port: {port}\ndownload:\n  dir: '%UserDownloads%'\n")
+payload = json.dumps({"objects":[{"platform":"wxchannels","content":item} for item in items]})
+threading.Thread(target=server.serve_forever,daemon=True).start()
 (root/"port").write_text(str(server.server_port))
-server.serve_forever()
-PY
+while True:
+    connection = http.client.HTTPConnection("127.0.0.1",port,timeout=3)
+    try:
+        connection.connect()
+    except ConnectionRefusedError:
+        time.sleep(0.1)
+        continue
+    connection.request("POST","/api/browse_history/create",payload,{"Content-Type":"application/json"})
+    response = connection.getresponse()
+    assert response.status == 200 and json.load(response)["data"]["created_count"] == 2
+    (root/"received").touch()
+    connection.close()
+    break
+threading.Event().wait()
+FIXTURE
 server=$!
-trap 'chmod 700 "$profiles"; kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
 for i in {1..100}; do
-    if [[ -s "$HOME/origin/port" ]]; then break; fi
+    if [[ -s "$test_root/origin/port" ]]; then break; fi
     sleep 0.1
 done
-port=$(cat "$HOME/origin/port")
+port=$(cat "$test_root/origin/port")
 sed "s/TEST_PORT/$port/g" tests/local-transfer.ts > target/LocalTransfer.test.ts
-shasum -a 256 "$cache"/* > "$HOME/cache.sha256"
-chmod 000 "$profiles"
-"$nsh_bin" test target/LocalTransfer.test.ts --junit target/transfer.xml >target/denied.log 2>&1 &
-runner=$!
-while kill -0 "$runner" 2>/dev/null && [[ ! -e "$data/downloads.json" ]]; do sleep 0.1; done
-chmod 700 "$profiles"
-wait "$runner" || { code=$?; tail -25 target/denied.log; exit "$code"; }
-cat target/denied.log
-shasum -c "$HOME/cache.sha256"
-cmp "$HOME/origin/sample.mp4" "$HOME/Downloads/露营日记.mp4"
-cmp "$HOME/origin/sample.mp4" "$HOME/Downloads/sample.mp4"
+CHANNELS_TEST_ROOT="$test_root" "$nsh_bin" test target/LocalTransfer.test.ts --junit target/transfer.xml
+test -e "$test_root/origin/received"
+test ! -e "$test_root/Library/Containers/com.tencent.xinWeChat"
+cmp "$test_root/origin/sample.mp4" "$test_root/Downloads/露营日记.mp4"
+cmp "$test_root/origin/sample.mp4" "$test_root/Downloads/sample.mp4"
 grep -q 'local-waiting.mp4' "$data/downloads.json"
 test ! -e "$data/proxy-recovery.json"
 test ! -e "$data/engines"

@@ -10,7 +10,8 @@ test("下载列表和服务管理可以切换，打开服务页面不会启动�
   await app.waitFor("请填写 HTTP 或 HTTPS 文件直链");
   await app.press("取消");
   await app.press("已发现视频");
-  await app.waitFor("读取本地记录");
+  await app.waitFor("开启微信模式");
+  await app.waitFor("连接本机服务");
   await app.press("管理下载服务");
   await app.waitFor("微信模式");
   await app.press("已暂停");
@@ -19,6 +20,7 @@ test("下载列表和服务管理可以切换，打开服务页面不会启动�
   expect(app.texts()).toContain("微信模式");
   expect(app.texts()).toContain("系统代理");
   expect(app.texts()).toContain("未接管");
+  expect(app.texts()).toContain("开启微信模式");
   await app.press("运行日志");
   expect(app.texts()).toContain("本次会话");
   await app.press("全部任务");

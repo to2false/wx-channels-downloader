@@ -56,7 +56,7 @@ fn row(ui: Ui, video: ReadSignal<Video>) -> View {
                             } else {
                                 &v.author
                             };
-                            format!("{author}  ·  微信缓存")
+                            author.to_owned()
                         })
                     })
                     .truncate()
@@ -68,6 +68,15 @@ fn row(ui: Ui, video: ReadSignal<Video>) -> View {
             let item = video.get();
             if item.submitted {
                 return view().child(text("已提交").text_color(GREEN).text_size(px(13.)));
+            }
+            if item.can_resolve
+                && ui.state.with(|s| {
+                    matches!(s.discovery.source, Source::Local { page: true }) && !s.scanning
+                })
+            {
+                return button("获取详情", false, move || {
+                    ui.dispatch(Command::ReadDetail(item.id.clone()))
+                });
             }
             if !item.available {
                 return view().child(
@@ -93,34 +102,74 @@ fn row(ui: Ui, video: ReadSignal<Video>) -> View {
         }))
 }
 
-fn connection(ui: Ui) -> View {
+pub(super) fn controls(ui: Ui) -> View {
     let state = ui.state.get();
-    let active = matches!(state.proxy, ProxyState::Active { .. });
-    let status = if state.scanning {
-        "正在读取微信缓存…"
-    } else if state.discovery.detected {
-        "已检测到视频号相关连接"
-    } else if active {
-        "微信模式已启动，等待视频号连接"
-    } else {
-        "本地记录 · 手动读取"
+    let source = state.discovery.source;
+    let status = match source {
+        Source::Idle if state.scanning => "正在连接…",
+        Source::Idle => "未开启",
+        Source::Proxy => "微信模式已开启",
+        Source::Listening => "正在接收本机上报",
+        Source::Local { page: true } => "视频号页面已连接",
+        Source::Local { page: false } => "仅有浏览记录，页面未连接",
     };
-    let mut group =
-        view().gap_2().child(
+    let active = source != Source::Idle;
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
             view()
-                .flex_row()
-                .gap_2()
-                .items_center()
-                .child(view().w(px(8.)).h(px(8.)).rounded_full().bg(if active {
-                    GREEN
-                } else {
-                    MUTED
-                }))
-                .child(text(status).flex_1().text_color(MUTED).text_size(px(13.)))
-                .child(button("管理下载服务", false, move || {
-                    ui.go(Screen::Service)
-                })),
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(if active { GREEN } else { MUTED }),
+        )
+        .child(text(status).text_color(MUTED).text_size(px(13.)))
+        .child(view().flex_1());
+    if !active && !state.scanning {
+        row = row
+            .child(button("接收视频记录", false, move || {
+                ui.dispatch(Command::Listen)
+            }))
+            .child(button("连接本机服务", false, move || {
+                ui.dispatch(Command::Discover)
+            }));
+        if !state.busy && state.proxy == ProxyState::Inactive {
+            row = row.child(button("开启微信模式", true, move || {
+                ui.dispatch(Command::EnableProxy)
+            }));
+        }
+    } else {
+        if matches!(source, Source::Local { page: true }) && !state.scanning {
+            row = row.child(button("读取最近播放", false, move || {
+                ui.dispatch(Command::ReadRecent)
+            }));
+        }
+        let stop = match source {
+            Source::Listening => "停止接收",
+            Source::Proxy => "关闭微信模式",
+            _ => "断开连接",
+        };
+        row = row.child(button(stop, false, move || {
+            ui.dispatch(Command::StopDiscovery)
+        }));
+    }
+    let mut group = view().gap_2().child(row);
+    if source == Source::Idle && !state.scanning {
+        group = group.child(
+            text("微信模式会临时开启系统代理，仅识别明文 HTTP 视频。退出应用时恢复代理。")
+                .text_size(px(13.))
+                .text_color(MUTED),
         );
+    }
+    if state.discovery.https_detected {
+        group = group.child(
+            text("检测到视频号相关 HTTPS 连接，代理无法读取其中的视频信息。")
+                .text_size(px(13.))
+                .text_color(MUTED),
+        );
+    }
     if let Some(message) = state.discovery_result {
         group = group.child(text(message).text_size(px(13.)).text_color(MUTED));
     }
@@ -140,18 +189,19 @@ pub(super) fn list(ui: Ui) -> View {
                 .child(heading("已发现视频"))
                 .child(view().flex_1())
                 .child(dynamic(move || {
-                    if ui.state.with(|s| s.scanning) {
+                    if ui
+                        .state
+                        .with(|s| s.scanning || !matches!(s.discovery.source, Source::Local { .. }))
+                    {
                         return view();
                     }
-                    let label = if ui.state.with(|s| s.discovery.scanned) {
-                        "刷新"
-                    } else {
-                        "读取本地记录"
-                    };
-                    button(label, false, move || ui.dispatch(Command::Discover))
+                    button("刷新", false, move || ui.dispatch(Command::Discover))
+                }))
+                .child(button("管理下载服务", false, move || {
+                    ui.go(Screen::Service)
                 })),
         )
-        .child(dynamic(move || connection(ui)))
+        .child(dynamic(move || controls(ui)))
         .child(view().h(px(1.)).bg(LINE))
         .child(when(empty, move || {
             view()
@@ -168,10 +218,18 @@ pub(super) fn list(ui: Ui) -> View {
                 .child(
                     text(move || {
                         ui.state.with(|s| {
-                            let hint = if s.discovery.scanned {
-                                "缓存中暂无视频详情。请在微信播放普通视频后刷新，部分微信版本可能不缓存详情。"
-                            } else {
-                                "读取本机微信缓存，或在服务管理中启动微信模式自动发现。"
+                            let hint = match s.discovery.source {
+                                Source::Idle => "开启微信模式自动识别，或选择本机数据源。",
+                                Source::Proxy => {
+                                    "在微信里播放视频。仅支持无需登录凭据的明文 HTTP MP4。"
+                                }
+                                Source::Listening => {
+                                    "等待本机工具上报。打开微信页面本身不会发送记录。"
+                                }
+                                Source::Local { page: true } => "请播放普通视频，或读取最近播放。",
+                                Source::Local { page: false } => {
+                                    "服务中暂无记录，请检查数据提供方是否已连接视频号页面。"
+                                }
                             };
                             hint.to_owned()
                         })
@@ -211,7 +269,11 @@ pub(super) fn list(ui: Ui) -> View {
                         .text_color(MUTED)
                         .text_size(px(13.)),
                 );
-            footer=footer.child(text(format!("可选 {} 条",available.len())).text_color(MUTED).text_size(px(13.)));
+            footer = footer.child(
+                text(format!("可选 {} 条", available.len()))
+                    .text_color(MUTED)
+                    .text_size(px(13.)),
+            );
             if !available.is_empty() {
                 let all = available.len() == count;
                 footer = footer.child(button(

@@ -1,9 +1,8 @@
 mod art;
-mod cache;
 mod discovery;
 mod tasks;
 
-use channels_core::{ClearFinished, Command, Filter, ProxyState, Query, Snapshot};
+use channels_core::{ClearFinished, Command, Filter, ProxyState, Query, Snapshot, Source};
 use nsh_core::{
     element::{ImageSrc, desktop as desk},
     prelude::*,
@@ -412,7 +411,7 @@ fn proxy_panel(ui: Ui) -> View {
         ),
         ProxyState::Inactive => (
             "未接管",
-            "仅启动微信模式时临时接管。已有代理或自动代理设置会保留。".into(),
+            "微信模式仅识别视频号媒体域名的明文 MP4。已有代理会保留。".into(),
             MUTED,
         ),
         ProxyState::Pending => (
@@ -438,6 +437,11 @@ fn proxy_panel(ui: Ui) -> View {
             ProxyState::Pending => Some(button("恢复网络设置", false, move || {
                 ui.dispatch(Command::RestoreNetwork)
             })),
+            ProxyState::Inactive if matches!(state.discovery.source, Source::Local { .. }) => {
+                Some(button("临时开启系统代理", false, move || {
+                    ui.dispatch(Command::EnableProxy)
+                }))
+            }
             _ => None,
         };
         if let Some(action) = action {
@@ -457,9 +461,10 @@ fn service(ui: Ui) -> View {
                 view()
                     .gap_4()
                     .child(view().p_4().gap_3().rounded(px(14.)).border_1().border_color(LINE)
-                        .child(text("自动发现视频").font_weight(FontWeight::SEMIBOLD))
-                        .child(text("启动后临时接管本机 HTTP 和 HTTPS 代理，检测视频号连接并只读扫描微信缓存。不会解密 HTTPS 或修改微信页面。").text_size(px(13.)).text_color(MUTED))
-                        .child(dynamic(move || cache::panel(ui,&ui.state.get()))))
+                        .child(text("视频数据源").font_weight(FontWeight::SEMIBOLD))
+                        .child(text("微信模式由客户端直接识别视频。也可连接本机服务读取记录，或接收其他工具上报的视频。").text_size(px(13.)).text_color(MUTED))
+                        .child(dynamic(move || discovery::controls(ui)))
+                        .child(text(move||ui.state.with(|s|format!("本机接收地址    http://127.0.0.1:{}/api/browse_history/create",s.discovery.port))).text_size(px(12.)).text_color(MUTED)))
                     .child(dynamic(move || proxy_panel(ui)))
                     .child(view().flex_row().child(button("查看已发现视频",false,move||ui.go(Screen::Discovery))))
                     .child(

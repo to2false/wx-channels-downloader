@@ -16,6 +16,10 @@ fn native(registry: &mut Registry) {
 #[component]
 pub fn App() -> impl IntoElement {
     let home = PathBuf::from(std::env::var_os("HOME").expect("无法确定用户目录"));
+    #[cfg(debug_assertions)]
+    let home = std::env::var_os("CHANNELS_TEST_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or(home);
     let dir = home.join("Library/Application Support/com.to2false.channelsdownloader");
     let (tx, rx) = mpsc::unbounded_channel();
     let (output, updates) = watch::channel(channels_core::Snapshot::default());
@@ -25,30 +29,36 @@ pub fn App() -> impl IntoElement {
             .enable_all()
             .build()
             .unwrap();
-        let profiles = discovery::wechat_profiles(&home);
-        let dest = download_dir(&workdir, &home);
-        runtime.block_on(controller::run(workdir, profiles, dest, rx, output));
+        let (dest, port) = settings(&workdir, &home);
+        runtime.block_on(controller::run(workdir, port, dest, rx, output));
     });
     channels_ui::window(tx, updates, dir)
 }
 
-fn download_dir(dir: &Path, home: &Path) -> std::path::PathBuf {
+fn settings(dir: &Path, home: &Path) -> (PathBuf, u16) {
     let configured = fs::read(dir.join("config.yaml"))
         .ok()
         .and_then(|bytes| serde_yaml_ng::from_slice::<Value>(&bytes).ok());
+    let port = configured
+        .as_ref()
+        .and_then(|cfg| cfg["api"]["port"].as_u64())
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(2022);
     let path = configured
         .as_ref()
         .and_then(|cfg| cfg["download"]["dir"].as_str())
         .unwrap_or("")
         .trim();
     if path.is_empty() {
-        return home.join("Downloads");
+        return (home.join("Downloads"), port);
     }
     let path = path
         .replace("%UserDownloads%", &home.join("Downloads").to_string_lossy())
         .replace("%CWD%", &dir.to_string_lossy());
-    match path.strip_prefix("~/") {
+    let dest = match path.strip_prefix("~/") {
         Some(relative) => home.join(relative),
         None => dir.join(path),
-    }
+    };
+    (dest, port)
 }

@@ -105,29 +105,34 @@ pub struct Video {
     pub author: String,
     pub submitted: bool,
     pub available: bool,
+    pub can_resolve: bool,
 }
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Discovery {
-    pub detected: bool,
+    pub https_detected: bool,
     pub videos: Vec<Video>,
-    pub scanned: bool,
+    pub source: Source,
+    pub port: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CacheAccess {
+pub enum Source {
     #[default]
-    Unchecked,
-    Checking,
-    Readable,
-    Missing,
-    Denied,
-    Failed,
+    Idle,
+    Proxy,
+    Listening,
+    Local {
+        page: bool,
+    },
 }
 
 #[derive(Debug)]
 pub enum Command {
-    CheckCache,
+    Listen,
+    ReadRecent,
+    ReadDetail(String),
+    StopDiscovery,
     Discover,
     DownloadVideos(Vec<String>),
     EnableProxy,
@@ -150,7 +155,6 @@ pub struct VideoSource {
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub ready: bool,
-    pub cache_access: CacheAccess,
     pub discovery: Discovery,
     pub scanning: bool,
     pub discovery_result: Option<String>,

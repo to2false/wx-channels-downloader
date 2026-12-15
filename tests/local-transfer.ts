@@ -1,15 +1,10 @@
 import { expect, open, test } from "nsh/test";
 
-test("微信缓存权限、视频识别与选择、直链、清理和退出均无需外部引擎", async () => {
+test("接收本机视频记录、选择下载、直链、清理和退出均无需微信数据权限", async () => {
   const app = await open("..", { platform: "macos", width: 980, height: 650 });
   await app.press("管理下载服务");
-  await app.waitFor("检测微信缓存权限");
-  expect(app.texts()).toContain("微信缓存 · 未检测");
-  expect(app.texts()).not.toContain("同意并启动微信模式");
-  await app.press("检测微信缓存权限");
-  await app.waitFor("微信缓存 · 访问被拒绝");
-  await app.waitFor("复制重置命令");
-  expect(app.texts()).toContain("系统设置 → 隐私与安全 → 文件和文件夹 → 视频号下载器");
+  await app.waitFor("接收视频记录");
+  expect(app.texts()).not.toContain("检测微信缓存权限");
   expect(app.texts()).toContain("未接管");
   await app.press("全部任务");
   await app.press("＋ 新建任务");
@@ -31,15 +26,16 @@ test("微信缓存权限、视频识别与选择、直链、清理和退出均�
   await app.press("确认清理");
   await app.waitFor("暂无任务");
   await app.press("服务管理");
-  await app.press("重新检测");
-  await app.waitFor("微信缓存 · 目录可读");
-  await app.waitFor("同意并启动微信模式");
+  await app.press("接收视频记录");
+  await app.waitFor("停止接收");
   expect(app.texts()).toContain("未接管");
   await app.press("已发现视频");
-  await app.press("读取本地记录");
   await app.waitFor("露营日记");
   await app.waitFor("共 2 条视频");
   await app.waitFor("缺少有效播放信息");
+  await app.press("全部任务");
+  await app.waitFor("暂无任务");
+  await app.press("已发现视频");
   await app.press("选择");
   await app.waitFor("已选 1 条");
   await app.press("取消全选");
@@ -65,6 +61,11 @@ test("微信缓存权限、视频识别与选择、直链、清理和退出均�
   await app.press("全部任务");
   await app.waitFor("local-waiting.mp4");
   expect(app.texts()).toContain("共 1 项");
+  await app.press("服务管理");
+  await app.press("停止接收");
+  await app.waitFor("接收视频记录");
+  await app.press("已发现视频");
+  await app.waitFor("暂未发现视频");
   await app.quitRequest();
   await app.waitUntil(() => app.quit(), { timeout: 10000 });
 }, 45000);
