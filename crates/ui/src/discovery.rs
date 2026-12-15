@@ -139,10 +139,16 @@ pub(super) fn list(ui: Ui) -> View {
                 .items_center()
                 .child(heading("已发现视频"))
                 .child(view().flex_1())
-                .child(dynamic(move||{
-                    if ui.state.with(|s|s.scanning){return view()}
-                    let label=if ui.state.with(|s|s.discovery.scanned){"刷新"}else{"读取本地记录"};
-                    button(label,false,move||ui.dispatch(Command::Discover))
+                .child(dynamic(move || {
+                    if ui.state.with(|s| s.scanning) {
+                        return view();
+                    }
+                    let label = if ui.state.with(|s| s.discovery.scanned) {
+                        "刷新"
+                    } else {
+                        "读取本地记录"
+                    };
+                    button(label, false, move || ui.dispatch(Command::Discover))
                 })),
         )
         .child(dynamic(move || connection(ui)))

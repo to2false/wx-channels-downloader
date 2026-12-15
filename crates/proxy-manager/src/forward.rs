@@ -42,14 +42,14 @@ impl Forwarder {
             let mut connections = JoinSet::new();
             let result = loop {
                 tokio::select! {
-                    _=&mut stop=>break Ok(()),
-                    Some(_)=connections.join_next()=>{},
-                    accepted=socket.accept()=>match accepted{
-                        Ok((stream,_)) if connections.len()<512=>{
-                            connections.spawn(forward(stream,client.clone(),signal.clone(),port));
+                    _ = &mut stop => break Ok(()),
+                    Some(_) = connections.join_next() => {},
+                    accepted = socket.accept() => match accepted {
+                        Ok((stream, _)) if connections.len() < 512 => {
+                            connections.spawn(forward(stream, client.clone(), signal.clone(), port));
                         }
-                        Ok(_)=>{},
-                        Err(error)=>break Err(error),
+                        Ok(_) => {},
+                        Err(error) => break Err(error),
                     }
                 }
             };
