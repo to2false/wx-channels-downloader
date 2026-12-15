@@ -45,6 +45,27 @@ fn page_records_filter_non_videos_and_keep_playback_secrets_private() {
 }
 
 #[test]
+fn serialized_wechat_content_is_unwrapped_before_video_parsing() {
+    let mut catalog = Catalog::default();
+    catalog.parse(&json!({
+        "content": serde_json::to_string(&json!({
+            "id": "serialized",
+            "contact": {"nickname": "作者"},
+            "objectDesc": {
+                "mediaType": 4,
+                "description": "序列化内容",
+                "media": [{"url": "https://example.org/video.mp4"}]
+            }
+        })).unwrap()
+    }));
+    let videos = catalog.videos();
+    assert_eq!(videos.len(), 1);
+    assert_eq!(videos[0].title, "序列化内容");
+    assert_eq!(videos[0].author, "作者");
+    assert!(videos[0].available);
+}
+
+#[test]
 fn fresh_playback_data_replaces_expired_urls_without_losing_a_complete_record() {
     let mut old = Catalog::default();
     old.parse(&json!({"id":"9223372036854775809","objectDesc":{"mediaType":4,"media":[{"url":"https://example.org/old"}]}}));

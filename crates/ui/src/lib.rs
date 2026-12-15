@@ -418,7 +418,7 @@ fn proxy_panel(ui: Ui) -> View {
         ),
         ProxyState::Inactive => (
             "未接管",
-            "微信模式仅识别视频号媒体域名的明文 MP4。已有代理会保留。".into(),
+            "微信模式会解析视频号 HTTPS 响应并识别媒体。已有代理会保留。".into(),
             MUTED,
         ),
         ProxyState::Pending => (
@@ -546,7 +546,7 @@ fn https_panel(ui: Ui) -> View {
         card = card
             .child(actions)
             .child(
-                text("本机服务证书  ·  127.0.0.1 / localhost  ·  每次启动重新生成，24 小时有效")
+                text("自签根 CA 证书  ·  用于信任本次本机 HTTPS 代理  ·  每次启动重新生成，24 小时有效")
                     .text_size(px(13.))
                     .text_color(MUTED),
             )
@@ -563,9 +563,9 @@ fn https_panel(ui: Ui) -> View {
             );
         if show {
             card = card.child(view().p_3().gap_2().rounded(px(8.)).bg(SIDE)
-                .child(text("仅为使用方配置代理证书").font_weight(FontWeight::MEDIUM).text_size(px(14.)))
+                .child(text("仅为使用方配置根 CA").font_weight(FontWeight::MEDIUM).text_size(px(14.)))
                 .child(text("1. 将上方地址填入使用方应用的 HTTPS 代理设置。").text_size(px(13.)))
-                .child(text("2. 在该应用的代理证书选项中选择本次 PEM，核对 SHA-256 指纹后再确认。").text_size(px(13.)))
+                .child(text("2. 在该应用中导入本次根 CA PEM，核对 SHA-256 指纹后再确认信任。").text_size(px(13.)))
                 .child(text("3. 保持目标网站的证书校验开启。代理重启后请更新地址和证书。").text_size(px(13.)))
                 .child(text("系统验证只反映 macOS 对本机证书的判断。应用单独信任后，这里仍可能显示未通过。无需修改系统信任。").text_color(MUTED).text_size(px(13.))));
         }

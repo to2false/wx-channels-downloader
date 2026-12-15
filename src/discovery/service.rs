@@ -67,12 +67,18 @@ impl Service {
             if visit["platform_id"] != "wxchannels" || visit["type"] != "video" {
                 continue;
             }
-            let extra: Value = visit["extra_data"]
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
+            let extra = match &visit["extra_data"] {
+                Value::String(raw) => serde_json::from_str(raw).unwrap_or_default(),
+                Value::Object(_) => visit["extra_data"].clone(),
+                _ => Value::Null,
+            };
+            let author = visit["accounts"]
+                .as_array()
+                .and_then(|accounts| accounts.first())
+                .and_then(|account| account["nickname"].as_str())
                 .unwrap_or_default();
             batch.parse(&json!({
-                "id":visit["external_id"],"objectNonceId":extra["nonce_id"],"contact":{"nickname":visit["accounts"][0]["nickname"]},
+                "id":visit["external_id"],"objectNonceId":extra["nonce_id"],"contact":{"nickname":author},
                 "objectDesc":{"description":visit["title"],"mediaType":4,
                     "media":[{"url":visit["url"],"decodeKey":extra["decode_key"]}]}
             }));

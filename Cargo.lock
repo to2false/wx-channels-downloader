@@ -1780,6 +1780,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "webpki-roots",
  "zeroize",
 ]
 

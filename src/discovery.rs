@@ -25,7 +25,7 @@ struct Item {
 fn media(value: &Value) -> Option<(Url, Option<u64>)> {
     let raw = value["url"].as_str()?;
     let token = value["urlToken"].as_str().unwrap_or_default();
-    if raw.len() + token.len() > 16384 {
+    if raw.len().checked_add(token.len())? > 16384 {
         return None;
     }
     let url = Url::parse(&format!("{raw}{token}")).ok()?;
@@ -42,6 +42,15 @@ fn media(value: &Value) -> Option<(Url, Option<u64>)> {
         v => Some(v.as_u64().or_else(|| v.as_str()?.parse().ok())?),
     };
     Some((url, key.filter(|k| *k != 0)))
+}
+
+fn short(value: &Value) -> String {
+    value
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(240)
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -81,6 +90,17 @@ impl Catalog {
 
     fn parse(&mut self, node: &Value) {
         if self.items.len() >= MAX_ITEMS {
+            return;
+        }
+        // Some versions of the local service put an object in `content` as a
+        // JSON string. Parse it at the boundary so the rest of the catalog
+        // only handles structured values.
+        if let Some(raw) = node.as_str() {
+            if raw.len() <= MAX_BODY {
+                if let Ok(value) = serde_json::from_str(raw) {
+                    self.parse(&value);
+                }
+            }
             return;
         }
         if let Some(list) = node.as_array() {
@@ -127,14 +147,6 @@ impl Catalog {
         let media = desc["media"]
             .as_array()
             .and_then(|list| list.iter().find_map(media));
-        let short = |value: &Value| {
-            value
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(240)
-                .collect()
-        };
         let nonce = node["objectNonceId"]
             .as_str()
             .filter(|value| !value.is_empty() && value.len() <= 128)
@@ -161,6 +173,14 @@ impl Catalog {
             }
         } else {
             self.items.push(item)
+        }
+    }
+
+    pub fn parse_bytes(&mut self, body: &[u8]) {
+        if body.len() <= MAX_BODY
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+        {
+            self.parse(&value);
         }
     }
 

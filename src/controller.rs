@@ -5,12 +5,16 @@ use crate::{
 use channels_core::{
     CertificateStatus, Command, HttpsEndpoint, PAGE_SIZE, ProxyState, Query, Snapshot, Source,
 };
-use proxy_manager::{Activity, Forwarder, Guard, HttpsProxy, Mac};
+use proxy_manager::{
+    Activity, CertificateAuthority, Forwarder, Guard, HttpsProxy, Mac, install_root_certificate,
+    remove_root_certificate,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
+use tempfile::NamedTempFile;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -22,26 +26,80 @@ fn record(state: &mut Snapshot, text: impl Into<String>) {
     state.events.truncate(100);
 }
 
+const CA_STATE: &str = "proxy-ca-fingerprint";
+
+fn clear_stale_ca(dir: &Path) -> io::Result<()> {
+    let path = dir.join(CA_STATE);
+    let Ok(value) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let fingerprint = value.trim();
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("代理根 CA 恢复记录无效"));
+    }
+    remove_root_certificate(fingerprint)?;
+    fs::remove_file(path)
+}
+
 struct Session {
     guard: Guard,
     proxy: Forwarder,
+    root_pem: NamedTempFile,
+    fingerprint: String,
 }
 
 impl Session {
     async fn start(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let proxy = Forwarder::bind(0).await?;
+        clear_stale_ca(dir)?;
+        let ca = CertificateAuthority::generate()?;
+        let fingerprint = ca.fingerprint();
+        let state_path = dir.join(CA_STATE);
+        let mut root_pem = tempfile::Builder::new()
+            .prefix("local-https-root-")
+            .suffix(".pem")
+            .tempfile_in(dir)?;
+        std::io::Write::write_all(&mut root_pem, ca.pem().as_bytes())?;
+        fs::write(&state_path, &fingerprint)?;
+        let proxy = Forwarder::bind_with_ca(0, ca).await?;
+        if let Err(error) = install_root_certificate(root_pem.path()) {
+            proxy.stop().await;
+            let _ = root_pem.close();
+            let _ = fs::remove_file(&state_path);
+            return Err(error);
+        }
         let port = proxy.port;
         let dir = dir.to_owned();
-        let guard = tokio::task::spawn_blocking(move || Guard::start(&dir, port)).await??;
-        Ok(Self { guard, proxy })
+        let guard = match tokio::task::spawn_blocking(move || Guard::start(&dir, port)).await? {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = remove_root_certificate(&fingerprint);
+                let _ = root_pem.close();
+                let _ = fs::remove_file(&state_path);
+                proxy.stop().await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            guard,
+            proxy,
+            root_pem,
+            fingerprint,
+        })
     }
 
     async fn stop(self) -> io::Result<()> {
         // Keep forwarding until the guard has restored both proxy settings.
         let result = tokio::task::spawn_blocking(move || self.guard.stop()).await;
         self.proxy.stop().await;
-        result?
+        let removed = remove_root_certificate(&self.fingerprint);
+        let state_path = self.root_pem.path().with_file_name(CA_STATE);
+        self.root_pem.close()?;
+        if removed.is_ok() {
+            let _ = fs::remove_file(state_path);
+        }
+        result??;
+        removed
     }
 }
 
@@ -232,9 +290,13 @@ pub async fn run(
                             catalog.add_mp4(&url, size);
                             state.discovery.videos = catalog.videos();
                         }
+                        Activity::Wechat {body, ..} if state.discovery.source == Source::Proxy => {
+                            catalog.parse_bytes(&body);
+                            state.discovery.videos = catalog.videos();
+                        }
                         Activity::Tunnel if !state.discovery.https_detected => {
                             state.discovery.https_detected = true;
-                            record(&mut state, "检测到视频号相关 HTTPS 连接，已原样转发");
+                            record(&mut state, "检测到视频号相关 HTTPS 连接，已建立解密通道");
                         }
                         _ => {}
                     }

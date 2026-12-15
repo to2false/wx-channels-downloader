@@ -28,13 +28,13 @@ async fn explicit_proxy_trust_and_end_to_end_tls_are_independent() {
     let proxy = HttpsProxy::start(dir.path()).await.unwrap();
     let port = proxy.port();
     let address = ("127.0.0.1", port);
-    let cert = CertificateDer::from_pem_file(proxy.certificate()).unwrap();
+    let root = CertificateDer::from_pem_file(proxy.certificate()).unwrap();
     let pem = std::fs::read_to_string(proxy.certificate()).unwrap();
     assert!(!pem.contains("PRIVATE KEY"));
-    // A second independent TLS service provides the destination certificate.
+    // A second independent TLS service provides another root and leaf pair.
     let destination = HttpsProxy::start(dir.path()).await.unwrap();
-    let target = CertificateDer::from_pem_file(destination.certificate()).unwrap();
-    assert_ne!(cert, target);
+    let target_root = CertificateDer::from_pem_file(destination.certificate()).unwrap();
+    assert_ne!(root, target_root);
     let check = proxy.certificate_check();
     std::fs::copy(destination.certificate(), proxy.certificate()).unwrap();
     assert_eq!(
@@ -42,23 +42,29 @@ async fn explicit_proxy_trust_and_end_to_end_tls_are_independent() {
         std::io::ErrorKind::InvalidData
     );
     std::fs::write(proxy.certificate(), pem).unwrap();
-    for (root, name) in [(target.clone(), "localhost"), (cert.clone(), "example.org")] {
+    for (trusted, name) in [
+        (target_root.clone(), "localhost"),
+        (root.clone(), "example.org"),
+    ] {
         let stream = TcpStream::connect(address).await.unwrap();
         assert!(
-            client(root)
+            client(trusted)
                 .connect(name.try_into().unwrap(), stream)
                 .await
                 .is_err()
         );
     }
-    let mut outer = client(cert.clone())
+    let mut outer = client(root.clone())
         .connect(
             "127.0.0.1".try_into().unwrap(),
             TcpStream::connect(address).await.unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(outer.get_ref().1.peer_certificates().unwrap(), &[cert]);
+    assert_ne!(
+        outer.get_ref().1.peer_certificates().unwrap().first(),
+        Some(&root)
+    );
     let host = format!("127.0.0.1:{}", destination.port());
     outer
         .write_all(format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
@@ -69,11 +75,14 @@ async fn explicit_proxy_trust_and_end_to_end_tls_are_independent() {
         response.push(outer.read_u8().await.unwrap());
     }
     assert!(response.starts_with(b"HTTP/1.1 200"));
-    let mut inner = client(target.clone())
+    let mut inner = client(target_root.clone())
         .connect("localhost".try_into().unwrap(), outer)
         .await
         .unwrap();
-    assert_eq!(inner.get_ref().1.peer_certificates().unwrap(), &[target]);
+    assert_ne!(
+        inner.get_ref().1.peer_certificates().unwrap().first(),
+        Some(&target_root)
+    );
     inner
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await

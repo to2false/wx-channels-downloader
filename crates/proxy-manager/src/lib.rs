@@ -1,11 +1,11 @@
 mod forward;
 mod https;
 pub use forward::{Activity, Forwarder};
-pub use https::HttpsProxy;
+pub use https::{CertificateAuthority, HttpsProxy};
 mod guard;
 mod macos;
 pub use guard::{Guard, run_guard, supervise};
-pub use macos::Mac;
+pub use macos::{Mac, install_root_certificate, remove_root_certificate};
 
 use serde::{Deserialize, Serialize};
 use std::{

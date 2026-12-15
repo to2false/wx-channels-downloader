@@ -1,11 +1,15 @@
 use crate::Forwarder;
 use graviola::{hashing::Sha256, signing::ecdsa};
-use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyUsagePurpose, PublicKeyData};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose,
+    PublicKeyData,
+};
 use sha2::Digest;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -43,56 +47,129 @@ impl rcgen::SigningKey for LocalKey {
     }
 }
 
-fn identity() -> io::Result<(TlsAcceptor, rcgen::Certificate)> {
+impl LocalKey {
+    fn private_key(&self) -> io::Result<Vec<u8>> {
+        let mut buf = Zeroizing::new([0; 256]);
+        self.key
+            .to_pkcs8_der(&mut buf[..])
+            .map(|der| der.to_vec())
+            .map_err(io::Error::other)
+    }
+}
+
+fn root_issuer() -> io::Result<rcgen::CertifiedIssuer<'static, LocalKey>> {
     let key = ecdsa::SigningKey::<ecdsa::P256>::generate().map_err(io::Error::other)?;
-    let signer = LocalKey {
+    let root_signer = LocalKey {
         public: key.private_key.public_key_uncompressed(),
         key,
     };
-    let mut params = CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()])
-        .map_err(io::Error::other)?;
-    params.distinguished_name = rcgen::DistinguishedName::new();
-    params
+    let now = OffsetDateTime::now_utc();
+    let mut root_params = CertificateParams::new(Vec::<String>::new()).map_err(io::Error::other)?;
+    root_params.distinguished_name = rcgen::DistinguishedName::new();
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Channels Local HTTPS Root CA");
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    root_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    root_params.serial_number = Some(rcgen::SerialNumber::from_slice(
+        &sha2::Sha256::digest(root_signer.public)[..16],
+    ));
+    root_params.not_before = now - Duration::from_secs(60);
+    root_params.not_after = now + LIFETIME;
+    rcgen::CertifiedIssuer::self_signed(root_params, root_signer).map_err(io::Error::other)
+}
+
+fn leaf(
+    issuer: &rcgen::CertifiedIssuer<'static, LocalKey>,
+    hosts: Vec<String>,
+) -> io::Result<(TlsAcceptor, rcgen::Certificate)> {
+    let key = ecdsa::SigningKey::<ecdsa::P256>::generate().map_err(io::Error::other)?;
+    let leaf_signer = LocalKey {
+        public: key.private_key.public_key_uncompressed(),
+        key,
+    };
+    let mut leaf_params = CertificateParams::new(hosts).map_err(io::Error::other)?;
+    leaf_params.distinguished_name = rcgen::DistinguishedName::new();
+    leaf_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Channels Local HTTPS Proxy");
-    params.is_ca = rcgen::IsCa::ExplicitNoCa;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.serial_number = Some(rcgen::SerialNumber::from_slice(
-        &sha2::Sha256::digest(signer.public)[..16],
+    leaf_params.is_ca = IsCa::ExplicitNoCa;
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.serial_number = Some(rcgen::SerialNumber::from_slice(
+        &sha2::Sha256::digest(leaf_signer.public)[..16],
     ));
     let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::from_secs(60);
-    params.not_after = now + LIFETIME;
-    let cert = params.self_signed(&signer).map_err(io::Error::other)?;
-    let mut buf = Zeroizing::new([0; 256]);
-    let private = signer
-        .key
-        .to_pkcs8_der(&mut buf[..])
+    leaf_params.not_before = now - Duration::from_secs(60);
+    leaf_params.not_after = now + LIFETIME;
+    let cert = leaf_params
+        .signed_by(&leaf_signer, issuer)
         .map_err(io::Error::other)?;
+    let private = leaf_signer.private_key()?;
     let mut config =
         ServerConfig::builder_with_provider(rustls_graviola::default_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_no_client_auth()
             .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(private.to_vec()).into(),
+                vec![cert.der().clone(), issuer.der().clone()],
+                PrivatePkcs8KeyDer::from(private).into(),
             )
             .map_err(io::Error::other)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((TlsAcceptor::from(std::sync::Arc::new(config)), cert))
 }
 
+#[derive(Clone)]
+pub struct CertificateAuthority {
+    issuer: Arc<rcgen::CertifiedIssuer<'static, LocalKey>>,
+    root: rcgen::Certificate,
+}
+
+impl CertificateAuthority {
+    pub fn generate() -> io::Result<Self> {
+        let issuer = Arc::new(root_issuer()?);
+        Ok(Self {
+            root: issuer.as_ref().as_ref().clone(),
+            issuer,
+        })
+    }
+
+    pub fn pem(&self) -> String {
+        self.root.pem()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        format!("{:X}", sha2::Sha256::digest(self.root.der()))
+    }
+
+    pub fn tls(&self, host: &str) -> io::Result<(TlsAcceptor, rcgen::Certificate)> {
+        leaf(&self.issuer, vec![host.to_owned()])
+    }
+
+    pub fn tls_with_names(
+        &self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+    ) -> io::Result<(TlsAcceptor, rcgen::Certificate)> {
+        leaf(&self.issuer, hosts.into_iter().map(Into::into).collect())
+    }
+}
+
 pub struct HttpsProxy {
     listener: Forwarder,
-    pem: NamedTempFile,
-    cert: rcgen::Certificate,
+    ca: CertificateAuthority,
+    root_pem: NamedTempFile,
+    leaf_pem: NamedTempFile,
     expires: Instant,
 }
 
 pub struct CertificateCheck {
     path: PathBuf,
+    identity: PathBuf,
     expected: String,
 }
 
@@ -117,7 +194,7 @@ impl CertificateCheck {
                 "offline",
                 "-c",
             ])
-            .arg(self.path)
+            .arg(self.identity)
             .output()?;
         match result.status.code() {
             Some(0) => Ok(true),
@@ -133,39 +210,51 @@ impl CertificateCheck {
 impl HttpsProxy {
     pub async fn start(dir: &Path) -> io::Result<Self> {
         let expires = Instant::now() + LIFETIME;
-        let (tls, cert) = identity()?;
+        let ca = CertificateAuthority::generate()?;
+        let (tls, leaf) = ca.tls_with_names(["localhost", "127.0.0.1"])?;
         std::fs::create_dir_all(dir)?;
-        let mut pem = tempfile::Builder::new()
-            .prefix("local-https-")
+        let mut root_pem = tempfile::Builder::new()
+            .prefix("local-https-root-")
             .suffix(".pem")
             .tempfile_in(dir)?;
-        pem.write_all(cert.pem().as_bytes())?;
-        let listener = Forwarder::listen(0, Some(tls)).await?;
+        root_pem.write_all(ca.pem().as_bytes())?;
+        let mut leaf_pem = tempfile::Builder::new()
+            .prefix("local-https-leaf-")
+            .suffix(".pem")
+            .tempfile_in(dir)?;
+        leaf_pem.write_all(leaf.pem().as_bytes())?;
+        let listener = Forwarder::listen(0, Some(tls), None).await?;
         Ok(Self {
             listener,
-            pem,
-            cert,
+            root_pem,
+            leaf_pem,
+            ca,
             expires,
         })
     }
 
     pub fn certificate(&self) -> &Path {
-        self.pem.path()
+        self.root_pem.path()
     }
 
     pub fn fingerprint(&self) -> String {
-        format!("{:X}", sha2::Sha256::digest(self.cert.der()))
+        self.ca.fingerprint()
     }
 
     pub fn certificate_check(&self) -> CertificateCheck {
         CertificateCheck {
-            path: self.certificate().to_owned(),
-            expected: self.cert.pem(),
+            path: self.root_pem.path().to_owned(),
+            identity: self.leaf_pem.path().to_owned(),
+            expected: self.ca.pem(),
         }
     }
 
     pub fn port(&self) -> u16 {
         self.listener.port
+    }
+
+    pub fn certificate_authority(&self) -> CertificateAuthority {
+        self.ca.clone()
     }
 
     pub async fn wait_closed(&mut self) -> &'static str {
@@ -177,6 +266,7 @@ impl HttpsProxy {
 
     pub async fn stop(self) -> io::Result<()> {
         self.listener.stop().await;
-        self.pem.close()
+        self.root_pem.close()?;
+        self.leaf_pem.close()
     }
 }

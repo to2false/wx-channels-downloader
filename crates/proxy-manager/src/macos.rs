@@ -1,10 +1,59 @@
 use super::{Backend, Device, Endpoint};
 use std::{
     io::{self, Write},
+    path::Path,
     process::{Command, Output, Stdio},
 };
 
 pub struct Mac;
+
+fn keychain() -> io::Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| io::Error::other("无法确定 macOS 用户目录"))?;
+    let login = home.join("Library/Keychains/login.keychain-db");
+    if login.exists() {
+        return Ok(login);
+    }
+    Err(io::Error::other("找不到 macOS 登录钥匙串"))
+}
+
+pub fn install_root_certificate(path: &Path) -> io::Result<()> {
+    let output = Command::new("/usr/bin/security")
+        .args([
+            "add-trusted-cert",
+            "-d",
+            "-r",
+            "trustRoot",
+            "-p",
+            "ssl",
+            "-p",
+            "basic",
+            "-k",
+        ])
+        .arg(keychain()?)
+        .arg(path)
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("无法将本次代理根 CA 加入登录钥匙串"))
+    }
+}
+
+pub fn remove_root_certificate(fingerprint: &str) -> io::Result<()> {
+    let output = Command::new("/usr/bin/security")
+        .args(["delete-certificate", "-Z", fingerprint])
+        .arg(keychain()?)
+        .output()?;
+    if output.status.success()
+        || String::from_utf8_lossy(&output.stderr).contains("could not be found")
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other("无法从登录钥匙串移除本次代理根 CA"))
+    }
+}
 
 fn checked(output: Output) -> io::Result<String> {
     let text = String::from_utf8_lossy(&output.stdout);
