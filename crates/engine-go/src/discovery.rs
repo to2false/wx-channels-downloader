@@ -1,5 +1,5 @@
 use super::{Error, GoEngine, wire};
-use channels_core::{Discovery, Video};
+use channels_core::{Discovery, Video, VideoSource};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ impl Visit {
             "objectNonceId":extra["nonce_id"].as_str().unwrap_or_default(),
             "contact":{"nickname":account.nickname,"username":account.external_id},
             "objectDesc":{"mediaType":4,"description":self.title,
-                "media":[{"url":self.url,"decodeKey":extra["decode_key"].as_str().unwrap_or_default()}]}
+                "media":[{"url":self.url,"decodeKey":extra["decode_key"]}]}
         });
         Some(Item {
             video: Video {
@@ -207,6 +207,44 @@ impl GoEngine {
         !self.catalog.recent.is_empty()
     }
 
+    fn playable(&self, id: &str) -> Result<&Item, Error> {
+        self.catalog
+            .items
+            .iter()
+            .chain(&self.catalog.recent)
+            .find(|i| i.video.id == id && i.video.available)
+            .ok_or_else(|| Error::Rejected("所选视频已失效，请刷新后重试".into()))
+    }
+
+    pub fn video_sources(&self, ids: &[String]) -> Result<Vec<VideoSource>, Error> {
+        let mut seen = HashSet::new();
+        ids.iter()
+            .filter(|id| seen.insert(*id))
+            .map(|id| {
+                let item = self.playable(id)?;
+                let media = &item.content["objectDesc"]["media"][0];
+                let url = format!(
+                    "{}{}",
+                    media["url"].as_str().unwrap_or_default(),
+                    media["urlToken"].as_str().unwrap_or_default()
+                );
+                let key = match &media["decodeKey"] {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => None,
+                    v => Some(v.as_u64().or_else(|| v.as_str()?.parse().ok()).ok_or_else(
+                        || Error::Rejected("视频解码信息无效，请尝试 Go 兼容模式".into()),
+                    )?),
+                };
+                Ok(VideoSource {
+                    id: id.clone(),
+                    title: item.video.title.clone(),
+                    url,
+                    key,
+                })
+            })
+            .collect()
+    }
+
     pub async fn download_videos(&mut self, ids: &[String]) -> Result<String, Error> {
         let mut selected = Vec::new();
         let mut objects = Vec::new();
@@ -214,13 +252,7 @@ impl GoEngine {
             if selected.contains(&id) || self.catalog.submitted.contains_key(id) {
                 continue;
             }
-            let item = self
-                .catalog
-                .items
-                .iter()
-                .chain(&self.catalog.recent)
-                .find(|i| i.video.id == *id && i.video.available)
-                .ok_or_else(|| Error::Rejected("所选视频已失效，请刷新后重试".into()))?;
+            let item = self.playable(id)?;
             selected.push(id);
             objects.push(
                 json!({"platform":"wxchannels","content":item.content,"auto_start":true,

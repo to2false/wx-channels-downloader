@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/engine-go", "crates/ui", "crates/proxy-manager"]
+members = ["crates/core", "crates/engine-go", "crates/http", "crates/ui", "crates/proxy-manager"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,8 @@ publish = false
 
 [workspace.dependencies]
 channels-core = { path = "crates/core" }
+channels-http = { path = "crates/http" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 engine-go = { path = "crates/engine-go" }
 channels-ui = { path = "crates/ui" }
 nsh-core = "=0.9.0"
@@ -22,10 +24,22 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+rand_isaac = "0.3"
+rand_core = "0.6"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror.workspace = true
 channels-core.workspace = true
+channels-http.workspace = true
+reqwest.workspace = true
 channels-ui.workspace = true
 engine-go.workspace = true
 proxy-manager = { path = "crates/proxy-manager" }
 nsh-core.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 nsh-platform-macos = { version = "=0.9.0", default-features = false, features = ["svg"] }
+
+[dev-dependencies]
+sha2 = "0.10"

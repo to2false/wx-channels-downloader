@@ -2,7 +2,7 @@ use std::{future::Future, path::PathBuf};
 
 pub const PAGE_SIZE: usize = 30;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Waiting,
     Preparing,
@@ -67,7 +67,7 @@ impl Default for Query {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Task {
     pub id: u64,
     pub name: String,
@@ -178,6 +178,7 @@ pub enum CachePhase {
 
 #[derive(Debug)]
 pub enum Command {
+    ChooseBackend(Backend),
     CheckCache,
     Discover,
     ReadRecent,
@@ -199,8 +200,24 @@ pub enum Command {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    #[default]
+    Native,
+    Go,
+}
+
+// Private playback information must never enter the UI snapshot or event log.
+pub struct VideoSource {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub key: Option<u64>,
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    pub backend: Backend,
     pub cache_access: CacheAccess,
     pub cache_phase: Option<CachePhase>,
     pub discovery: Discovery,

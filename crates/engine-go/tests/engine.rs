@@ -126,7 +126,7 @@ download:
         let request: Value =
             serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(request["data"]["key"], "key:channels:play_history");
-        let video = json!({"id":"777","contact":{"nickname":"测试作者"},"objectDesc":{"mediaType":4,"description":"散步","media":[{"url":format!("http://127.0.0.1:{port}/api/status?video=1")}] }});
+        let video = json!({"id":"777","contact":{"nickname":"测试作者"},"objectDesc":{"mediaType":4,"description":"散步","media":[{"url":format!("http://127.0.0.1:{port}/api/status?video=1"), "urlToken":"&part=test", "decodeKey":"18446744073709551614"}] }});
         let response = json!({"id":request["data"]["id"],"data":{"errCode":0,"data":{"objects":[video,video,{"id":"778","objectDesc":{"mediaType":2}}]}}});
         ws.send(Message::Text(response.to_string().into()))
             .await
@@ -151,6 +151,13 @@ download:
     assert_eq!(scan.videos[0].title, "散步");
     assert!(scan.videos[0].available);
     assert!(scan.videos[0].from_wechat);
+    let sources = owner.video_sources(&["777".into(), "777".into()]).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].key, Some(u64::MAX - 1));
+    assert_eq!(
+        sources[0].url,
+        format!("http://127.0.0.1:{port}/api/status?video=1&part=test")
+    );
     assert!(owner.download_videos(&["unknown".into()]).await.is_err());
     assert_eq!(owner.tasks(Query::default()).await.unwrap().total, 2);
     ws.close(None).await.unwrap();

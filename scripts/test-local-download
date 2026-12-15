@@ -52,4 +52,6 @@ grep -q '"auto_disabled":true' "$data/engines/state.json"
 test -x "$data"/engines/v*/wx_video_download
 grep -q server_statuses "$test_home/Downloads/status_.json"
 grep -q server_statuses "$test_home/Downloads/露营日记_.mp4"
+grep -q server_statuses "$test_home/Downloads/露营日记.mp4"
+grep -q local-waiting.mp4 "$data/downloads.json"
 grep -q 'Downloader has been shut down' "$data/engine.log"

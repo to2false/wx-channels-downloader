@@ -5,7 +5,7 @@ mod network;
 pub use discovery::Recent;
 pub mod updates;
 mod wire;
-pub use network::runtime_config;
+pub use network::{download_dir, runtime_config};
 
 use channels_core::{
     Action, ClearFinished, DownloadEngine, Filter, PAGE_SIZE, Page, Query, Service, StartMode,
@@ -66,7 +66,7 @@ pub struct GoEngine {
 
 impl GoEngine {
     pub fn new(port: u16, exe: PathBuf, dir: PathBuf) -> Result<Self, Error> {
-        let client = Client::builder()
+        let client = channels_http::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))

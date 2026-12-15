@@ -173,6 +173,7 @@ pub(super) fn list(ui: Ui) -> View {
                     ui.dispatch(Command::Discover)
                 })),
         )
+        .child(dynamic(move || backend_selector(ui)))
         .child(dynamic(move || connection(ui)))
         .child(view().h(px(1.)).bg(LINE))
         .child(when(empty, move || {

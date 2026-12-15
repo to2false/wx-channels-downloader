@@ -1,5 +1,7 @@
+use crate::downloads::{self, Queue};
 use channels_core::{
-    CacheAccess, Command, DownloadEngine, PAGE_SIZE, ProxyState, Query, Snapshot, StartMode,
+    Backend, CacheAccess, Command, DownloadEngine, PAGE_SIZE, ProxyState, Query, Snapshot,
+    StartMode,
 };
 use engine_go::{
     Error, GoEngine,
@@ -23,7 +25,7 @@ fn record(state: &mut Snapshot, text: String) {
     state.events.truncate(100);
 }
 
-async fn refresh(engine: &mut GoEngine, state: &mut Snapshot) {
+async fn refresh(engine: &mut GoEngine, state: &mut Snapshot, queue: Option<&Queue>) {
     if let Err(err) = engine.check_guard() {
         record(state, err.to_string());
         state.notice = Some(err.to_string());
@@ -63,16 +65,8 @@ async fn refresh(engine: &mut GoEngine, state: &mut Snapshot) {
                 );
             }
             state.service = Some(service);
-            match engine.tasks(state.query).await {
-                Ok(page) => state.page = page,
-                Err(err) => {
-                    state.page = Default::default();
-                    state.notice = Some(format!("加载任务失败：{err}"));
-                }
-            }
         }
         Err(err) => {
-            state.page = Default::default();
             if previous.is_some() || state.events.is_empty() {
                 record(state, format!("未连接引擎 · {err}"));
             }
@@ -81,6 +75,16 @@ async fn refresh(engine: &mut GoEngine, state: &mut Snapshot) {
             }
         }
     }
+    state.page = if let Some(native) = queue.filter(|_| state.backend == Backend::Native) {
+        native.page(state.query)
+    } else if state.service.is_some() {
+        engine.tasks(state.query).await.unwrap_or_else(|err| {
+            state.notice = Some(format!("加载任务失败：{err}"));
+            Default::default()
+        })
+    } else {
+        Default::default()
+    };
 }
 
 pub async fn run(
@@ -88,6 +92,7 @@ pub async fn run(
     mut engine: GoEngine,
     recovery: std::io::Result<bool>,
     profiles: std::path::PathBuf,
+    queue: Result<Queue, downloads::Error>,
     mut input: mpsc::UnboundedReceiver<Command>,
     output: watch::Sender<Snapshot>,
 ) {
@@ -95,6 +100,14 @@ pub async fn run(
         engine: store.info(),
         ..Snapshot::default()
     };
+    let mut queue = queue
+        .map_err(|e| {
+            state.backend = Backend::Go;
+            state.notice = Some(e.to_string());
+        })
+        .ok();
+    let mut progress = tokio::time::interval(Duration::from_millis(250));
+    progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     match recovery {
         Ok(true) => record(&mut state, "已处理上次退出时遗留的代理设置".into()),
         Ok(false) => {}
@@ -118,6 +131,22 @@ pub async fn run(
         let command = tokio::select! {
             biased;
             cmd = input.recv() => cmd.unwrap_or(Command::Quit),
+            _ = progress.tick(), if queue.as_ref().is_some_and(Queue::running) => {
+                let Some(native) = queue.as_mut() else { continue };
+                if let Err(e) = native.tick() {
+                    state.notice = Some(e.to_string());
+                }
+                if state.backend == Backend::Native {
+                    state.page = native.page(state.query);
+                    for video in &mut state.discovery.videos {
+                        video.submitted = native.submitted(&video.id);
+                    }
+                }
+                if *output.borrow() != state {
+                    output.send_replace(state.clone());
+                }
+                continue;
+            }
             Some(result) = checks.join_next() => {
                 state.cache_access = result.unwrap_or(CacheAccess::Failed);
                 output.send_replace(state.clone());
@@ -168,7 +197,7 @@ pub async fn run(
             }
             _ = scan_timer.tick(), if state.service.is_some() => Command::Discover,
             _ = tokio::time::sleep_until(next) => Command::Refresh,
-            _ = engine.changed(), if state.service.is_some() => {
+            _ = engine.changed(), if state.service.is_some() && state.backend==Backend::Go => {
                 // Coalesce bursts of progress events to at most two list reads per second.
                 next = next.min(last + Duration::from_millis(500));
                 continue;
@@ -188,7 +217,21 @@ pub async fn run(
             state.busy = true;
             output.send_replace(state.clone());
         }
+        let native = queue.as_mut().filter(|_| state.backend == Backend::Native);
         let result = match command {
+            Command::ChooseBackend(backend) => {
+                if backend == Backend::Native && queue.is_none() {
+                    Err(Error::Rejected(
+                        "内置任务记录不可用，请检查 downloads.json".into(),
+                    ))
+                } else {
+                    state.backend = backend;
+                    state.query.page = 1;
+                    state.discovery_result = None;
+                    scan_timer.reset_immediately();
+                    Ok(())
+                }
+            }
             Command::CheckCache => {
                 if checks.is_empty() {
                     let path = profiles.clone();
@@ -201,7 +244,14 @@ pub async fn run(
             Command::Discover => {
                 if state.service.is_some() {
                     match engine.discover().await {
-                        Ok(scan) => state.discovery = scan,
+                        Ok(mut scan) => {
+                            if let Some(native) = native {
+                                for v in &mut scan.videos {
+                                    v.submitted = native.submitted(&v.id);
+                                }
+                            }
+                            state.discovery = scan;
+                        }
                         Err(_) => {
                             state.discovery.warning =
                                 Some("读取本地浏览记录失败，请确认引擎版本并刷新。".into())
@@ -224,7 +274,13 @@ pub async fn run(
             }
             Command::DownloadVideos(ids) => {
                 state.discovery_result = None;
-                engine.download_videos(&ids).await.map(|summary| {
+                let result = match native {
+                    None => engine.download_videos(&ids).await,
+                    Some(queue) => engine
+                        .video_sources(&ids)
+                        .and_then(|sources| queue.videos(sources).map_err(native_error)),
+                };
+                result.map(|summary| {
                     record(&mut state, summary.clone());
                     state.discovery_result = Some(summary);
                     scan_timer.reset_immediately();
@@ -318,22 +374,41 @@ pub async fn run(
                     Ok(())
                 };
                 if quitting && stopped.is_ok() {
+                    if let Some(native) = &mut queue
+                        && let Err(e) = native.shutdown().await
+                    {
+                        state.notice = Some(e.to_string());
+                        state.busy = false;
+                        output.send_replace(state.clone());
+                        continue;
+                    }
                     state.quit = true;
                     output.send_replace(state);
                     return;
                 }
                 stopped
             }
-            Command::Create(url) => engine.create(&url).await.map(|_| {
+            Command::Create(url) => match native {
+                Some(queue) => queue.create(&url).map_err(native_error),
+                None => engine.create(&url).await,
+            }
+            .map(|_| {
                 state.created += 1;
                 state.query = Query::default();
                 record(&mut state, "已添加直链任务，等待开始".into());
             }),
-            Command::Apply(id, action) => engine.apply(id, action).await.map(|_| {
+            Command::Apply(id, action) => match native {
+                Some(queue) => queue.apply(id, action).await.map_err(native_error),
+                None => engine.apply(id, action).await,
+            }
+            .map(|_| {
                 record(&mut state, format!("已提交任务 #{id} 的操作"));
             }),
             Command::ClearFinished(target) => {
-                let result = engine.clear_finished(target).await;
+                let result = match native {
+                    Some(queue) => queue.clear(target).map_err(native_error),
+                    None => engine.clear_finished(target).await,
+                };
                 scan_timer.reset_immediately();
                 result.map(|count| {
                     record(
@@ -351,7 +426,7 @@ pub async fn run(
             }
         }
         let was_connected = state.service.is_some();
-        refresh(&mut engine, &mut state).await;
+        refresh(&mut engine, &mut state, queue.as_ref()).await;
         if state.service.is_none() {
             recent.shutdown().await;
             engine.clear_discovery();
@@ -363,7 +438,7 @@ pub async fn run(
         }
         if state.query.page > 1 && state.page.tasks.is_empty() {
             state.query.page = state.page.total.div_ceil(PAGE_SIZE).max(1);
-            refresh(&mut engine, &mut state).await;
+            refresh(&mut engine, &mut state, queue.as_ref()).await;
         }
         state.busy = false;
         last = Instant::now();
@@ -377,4 +452,8 @@ pub async fn run(
             }
         });
     }
+}
+
+fn native_error(e: downloads::Error) -> Error {
+    Error::Rejected(e.to_string())
 }

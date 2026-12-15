@@ -217,7 +217,7 @@ fn add_task(ui: Ui) -> View {
                 .child(button("加入队列", true, submit)),
         )
         .child(
-            text("直链加入队列后需手动开始。视频号内容请从微信内的下载按钮添加。")
+            text("直链加入队列后需手动开始。视频号内容请从「已发现视频」选择下载。")
                 .text_size(px(12.))
                 .text_color(MUTED),
         )
@@ -231,7 +231,10 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
         Filter::Finished => "已完成的任务",
         Filter::Failed => "失败与取消的任务",
     };
-    let online = move || ui.state.with(|s| s.service.is_some());
+    let online = move || {
+        ui.state
+            .with(|s| s.backend == Backend::Native || s.service.is_some())
+    };
     view()
         .flex_1()
         .gap_3()
@@ -272,6 +275,7 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                     buttons
                 })),
         )
+        .child(dynamic(move || backend_selector(ui)))
         .child(when(
             move || ui.clearing.get().is_some() && online(),
             move || dynamic(move || clear_confirmation(ui)),
@@ -321,9 +325,16 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                     .child(when(
                         move || online() && filter == Filter::All,
                         move || {
-                            view().pt_2().child(button("查看已发现视频", true, move || {
-                                ui.go(Screen::Discovery)
-                            }))
+                            view()
+                                .pt_2()
+                                .flex_row()
+                                .gap_2()
+                                .child(button("查看已发现视频", true, move || {
+                                    ui.go(Screen::Discovery)
+                                }))
+                                .child(button("管理下载服务", false, move || {
+                                    ui.go(Screen::Service)
+                                }))
                         },
                     ))
                     .child(when(

@@ -1,0 +1,9 @@
+[package]
+name = "channels-http"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+rustls-graviola = "0.4"

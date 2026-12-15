@@ -1,4 +1,5 @@
 mod controller;
+mod downloads;
 
 use channels_core::Snapshot;
 use engine_go::{GoEngine, updates::Store};
@@ -31,6 +32,7 @@ pub fn App() -> impl IntoElement {
         runtime.block_on(async move {
             // Startup recovery must also run if the engine manifest is unreadable.
             let recovery = proxy_manager::recover(&proxy_manager::Mac, &workdir);
+            let queue = downloads::Queue::open(&workdir, engine_go::download_dir(&workdir, &home));
             let local = Store::open(&workdir).and_then(|store| {
                 GoEngine::new(port, store.executable(), workdir).map(|engine| (store, engine))
             });
@@ -41,6 +43,7 @@ pub fn App() -> impl IntoElement {
                         engine,
                         recovery,
                         engine_go::wechat_profiles(&home),
+                        queue,
                         rx,
                         output,
                     )

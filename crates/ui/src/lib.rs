@@ -4,7 +4,9 @@ mod discovery;
 mod tasks;
 mod updates;
 
-use channels_core::{ClearFinished, Command, Filter, ProxyState, Query, Snapshot, StartMode};
+use channels_core::{
+    Backend, ClearFinished, Command, Filter, ProxyState, Query, Snapshot, StartMode,
+};
 use nsh_core::{
     element::{ImageSrc, desktop as desk},
     prelude::*,
@@ -52,6 +54,7 @@ impl Ui {
         if matches!(
             cmd,
             Command::Create(_)
+                | Command::ChooseBackend(_)
                 | Command::Apply(..)
                 | Command::ClearFinished(_)
                 | Command::DownloadVideos(_)
@@ -171,7 +174,12 @@ pub fn window(
                 ui.adding.set(false);
                 ui.screen.set(Screen::Tasks(Filter::All));
             }
-            if next.service.is_none() {
+            if next.backend != ui.state.with(|s| s.backend) {
+                ui.selected.set(Vec::new());
+                ui.adding.set(false);
+                ui.clearing.set(None);
+            }
+            if next.backend == Backend::Go && next.service.is_none() {
                 ui.clearing.set(None);
             }
             if !ui.selected.with(Vec::is_empty) && ui.state.with(|s| s.discovery != next.discovery)
@@ -370,7 +378,7 @@ fn sidebar(ui: Ui) -> View {
                 item = item.child(
                     text(move || {
                         ui.state.with(|s| {
-                            if s.service.is_some() {
+                            if s.backend==Backend::Native || s.service.is_some() {
                                 s.page.counts[i].to_string()
                             } else {
                                 String::new()
@@ -406,7 +414,8 @@ fn sidebar(ui: Ui) -> View {
                     ui.state.with(|s| {
                         match (s.busy, &s.service, s.owned) {
                             (true, _, _) => "正在处理…",
-                            (_, None, _) => "引擎未连接",
+                            (_, None, _) if s.backend == Backend::Native => "内置下载可用",
+                            (_, None, _) => "Go 引擎未连接",
                             (_, Some(_), true) => "本地引擎运行中",
                             _ => "已连接外部引擎",
                         }
@@ -421,6 +430,26 @@ fn sidebar(ui: Ui) -> View {
 
 fn heading(label: &'static str) -> Text {
     text(label).text_size(px(24.)).font_weight(FontWeight::BOLD)
+}
+
+fn backend_selector(ui: Ui) -> View {
+    let selected = ui.state.with(|s| s.backend);
+    let mut row = view().flex_row().items_center().gap_2();
+    for (backend, label) in [(Backend::Native, "内置下载"), (Backend::Go, "Go 兼容")] {
+        row = row.child(button(label, selected == backend, move || {
+            if selected != backend {
+                ui.dispatch(Command::ChooseBackend(backend));
+            }
+        }));
+    }
+    row.child(view().flex_1()).child(
+        text(match selected {
+            Backend::Native => "当前使用内置下载引擎",
+            Backend::Go => "当前使用 Go 下载引擎",
+        })
+        .text_color(MUTED)
+        .text_size(px(12.)),
+    )
 }
 
 fn service_controls(ui: Ui) -> View {
@@ -458,12 +487,12 @@ fn service_controls(ui: Ui) -> View {
         }));
     } else if state.engine.installed.is_none() {
         return group.child(
-            text("首次使用请下载或导入引擎。安装完成后，可选择微信模式或仅下载模式。")
+            text("直链可直接使用内置下载。微信视频识别和查看旧任务需要安装并启动 Go 引擎。")
                 .text_size(px(14.))
                 .text_color(MUTED),
         );
     } else {
-        group = group.child(text("尚未连接下载服务").font_weight(FontWeight::SEMIBOLD));
+        group = group.child(text("Go 引擎尚未连接").font_weight(FontWeight::SEMIBOLD));
         if !state.owned && !state.busy {
             // Keep download-only controls above the variable-height permission guidance.
             return group

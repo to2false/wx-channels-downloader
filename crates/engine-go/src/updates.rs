@@ -74,38 +74,38 @@ fn archive_name(tag: &str) -> String {
     format!("wx_video_download_{tag}_darwin_arm64.zip")
 }
 
-// Use macOS's HTTPS client without inheriting ~/.curlrc or following non-HTTPS redirects.
 async fn fetch(url: &str, file: &Path, seconds: u32, limit: u64) -> Result<(), Error> {
-    let output = tokio::process::Command::new("/usr/bin/curl")
-        .args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            &seconds.to_string(),
-            "--max-filesize",
-            &limit.to_string(),
-            "--output",
-        ])
-        .arg(file)
-        .arg(url)
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if !output.status.success() {
-        return Err(Error::Rejected(format!(
-            "无法从 GitHub 获取引擎资源，请检查网络后重试（curl {}）",
-            output.status.code().unwrap_or_default()
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let network_error = |_: reqwest::Error| reject("无法从 GitHub 获取引擎资源，请检查网络后重试");
+    let mut response = channels_http::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(seconds.into()))
+        .build()?
+        .get(url)
+        .send()
+        .await
+        .map_err(network_error)?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(reject(&format!(
+            "获取 GitHub 引擎资源失败（HTTP {}）",
+            response.status()
         )));
     }
+    if response.content_length().is_some_and(|len| len > limit) {
+        return Err(reject("引擎资源超过大小限制"));
+    }
+    let mut output = tokio::fs::File::create(file).await?;
+    let mut remaining = limit;
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| reject("引擎资源超过大小限制"))?;
+        output.write_all(&chunk).await?;
+    }
+    output.flush().await?;
     Ok(())
 }
 

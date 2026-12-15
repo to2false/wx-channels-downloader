@@ -10,6 +10,27 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::time::{Duration, Instant, sleep};
 
+pub fn download_dir(dir: &Path, home: &Path) -> std::path::PathBuf {
+    let configured = fs::read(dir.join("config.yaml"))
+        .ok()
+        .and_then(|bytes| serde_yaml_ng::from_slice::<Value>(&bytes).ok());
+    let path = configured
+        .as_ref()
+        .and_then(|cfg| cfg["download"]["dir"].as_str())
+        .unwrap_or("")
+        .trim();
+    if path.is_empty() {
+        return home.join("Downloads");
+    }
+    let path = path
+        .replace("%UserDownloads%", &home.join("Downloads").to_string_lossy())
+        .replace("%CWD%", &dir.to_string_lossy());
+    match path.strip_prefix("~/") {
+        Some(relative) => home.join(relative),
+        None => dir.join(path),
+    }
+}
+
 pub fn runtime_config(dir: &Path, port: u16, mode: StartMode) -> Result<NamedTempFile, Error> {
     let original = dir.join("config.yaml");
     if !original.try_exists()? {
