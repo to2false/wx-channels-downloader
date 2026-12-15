@@ -1,3 +1,5 @@
+mod forward;
+pub use forward::Forwarder;
 mod guard;
 mod macos;
 pub use guard::{Guard, run_guard, supervise};
