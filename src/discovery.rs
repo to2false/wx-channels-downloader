@@ -23,8 +23,14 @@ struct Item {
 }
 
 fn media(value: &Value) -> Option<(Url, Option<u64>)> {
-    let raw = value["url"].as_str()?;
-    let token = value["urlToken"].as_str().unwrap_or_default();
+    let raw = value["url"]
+        .as_str()
+        .or_else(|| value["downloadUrl"].as_str())
+        .or_else(|| value["download_url"].as_str())?;
+    let token = value["urlToken"]
+        .as_str()
+        .or_else(|| value["url_token"].as_str())
+        .unwrap_or_default();
     if raw.len().checked_add(token.len())? > 16384 {
         return None;
     }
@@ -36,12 +42,22 @@ fn media(value: &Value) -> Option<(Url, Option<u64>)> {
     {
         return None;
     }
-    let key = match &value["decodeKey"] {
+    let key = match value
+        .get("decodeKey")
+        .filter(|value| !value.is_null())
+        .or_else(|| value.get("decode_key"))
+        .or_else(|| value.get("key"))
+        .unwrap_or(&Value::Null)
+    {
         Value::Null => None,
         Value::String(s) if s.is_empty() => None,
         v => Some(v.as_u64().or_else(|| v.as_str()?.parse().ok())?),
     };
     Some((url, key.filter(|k| *k != 0)))
+}
+
+fn media_type(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
 fn short(value: &Value) -> String {
@@ -96,10 +112,10 @@ impl Catalog {
         // JSON string. Parse it at the boundary so the rest of the catalog
         // only handles structured values.
         if let Some(raw) = node.as_str() {
-            if raw.len() <= MAX_BODY {
-                if let Ok(value) = serde_json::from_str(raw) {
-                    self.parse(&value);
-                }
+            if raw.len() <= MAX_BODY
+                && let Ok(value) = serde_json::from_str(raw)
+            {
+                self.parse(&value);
             }
             return;
         }
@@ -136,7 +152,7 @@ impl Catalog {
             }
             return;
         }
-        if desc["mediaType"] != 4 || !node["liveInfo"].is_null() {
+        if media_type(&desc["mediaType"]) != Some(4) || !node["liveInfo"].is_null() {
             return;
         }
         let id = match &node["id"] {
@@ -180,7 +196,11 @@ impl Catalog {
         if body.len() <= MAX_BODY
             && let Ok(value) = serde_json::from_slice::<Value>(body)
         {
-            self.parse(&value);
+            let mut batch = Self::default();
+            batch.parse(&value);
+            if !batch.items.is_empty() {
+                self.merge(batch);
+            }
         }
     }
 

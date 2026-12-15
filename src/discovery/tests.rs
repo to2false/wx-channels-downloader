@@ -45,33 +45,34 @@ fn page_records_filter_non_videos_and_keep_playback_secrets_private() {
 }
 
 #[test]
-fn serialized_wechat_content_is_unwrapped_before_video_parsing() {
+fn media_fields_accept_string_types_and_snake_case_names() {
     let mut catalog = Catalog::default();
     catalog.parse(&json!({
-        "content": serde_json::to_string(&json!({
-            "id": "serialized",
-            "contact": {"nickname": "作者"},
-            "objectDesc": {
-                "mediaType": 4,
-                "description": "序列化内容",
-                "media": [{"url": "https://example.org/video.mp4"}]
-            }
-        })).unwrap()
+        "id": "alternate-fields",
+        "contact": {"nickname": "作者"},
+        "objectDesc": {
+            "mediaType": "4",
+            "description": "兼容字段",
+            "media": [{
+                "download_url": "https://example.org/video.mp4",
+                "url_token": "",
+                "decode_key": "123"
+            }]
+        }
     }));
     let videos = catalog.videos();
     assert_eq!(videos.len(), 1);
-    assert_eq!(videos[0].title, "序列化内容");
-    assert_eq!(videos[0].author, "作者");
     assert!(videos[0].available);
+    let source = catalog.sources(&["alternate-fields".into()]).unwrap();
+    assert_eq!(source[0].url, "https://example.org/video.mp4");
+    assert_eq!(source[0].key, Some(123));
 }
 
 #[test]
 fn fresh_playback_data_replaces_expired_urls_without_losing_a_complete_record() {
     let mut old = Catalog::default();
     old.parse(&json!({"id":"9223372036854775809","objectDesc":{"mediaType":4,"media":[{"url":"https://example.org/old"}]}}));
-    let mut fresh = Catalog::default();
-    fresh.parse(&json!({"data":{"data":{"object":{"id":9223372036854775809u64,"contact":{"nickname":"作者"},"objectDesc":{"mediaType":4,"media":[{"url":"https://example.org/new","decodeKey":"18446744073709551614"}]}}}}}));
-    old.merge(fresh);
+    old.parse_bytes(json!({"data":{"data":{"object":{"id":9223372036854775809u64,"contact":{"nickname":"作者"},"objectDesc":{"mediaType":4,"media":[{"url":"https://example.org/new","decodeKey":"18446744073709551614"}]}}}}}).to_string().as_bytes());
     let mut partial = Catalog::default();
     partial.parse(&json!({"id":"9223372036854775809","objectDesc":{"mediaType":4}}));
     old.merge(partial);
@@ -81,6 +82,18 @@ fn fresh_playback_data_replaces_expired_urls_without_losing_a_complete_record() 
     let sources = old.sources(&[videos[0].id.clone()]).unwrap();
     assert_eq!(sources[0].key, Some(u64::MAX - 1));
     assert_eq!(sources[0].url, "https://example.org/new");
+}
+
+#[test]
+fn proxy_keeps_new_videos_after_reaching_capacity() {
+    let mut catalog = Catalog::default();
+    let records: Vec<_> = (0..MAX_ITEMS)
+        .map(|id| json!({"id":id, "objectDesc":{"mediaType":4}}))
+        .collect();
+    catalog.parse_bytes(json!(records).to_string().as_bytes());
+    catalog.parse_bytes(br#"{"id":"latest","objectDesc":{"mediaType":4}}"#);
+    assert_eq!(catalog.items.len(), MAX_ITEMS);
+    assert_eq!(catalog.items[0].video.id, "latest");
 }
 
 #[tokio::test]
@@ -127,6 +140,27 @@ async fn reject_untrusted_or_invalid_reports_and_release_listener() {
         .unwrap()
         .unwrap();
     assert_eq!(batch.videos()[0].title, "Test");
+    let serialized = json!({"id":"serialized","contact":{"nickname":"作者"},
+        "objectDesc":{"mediaType":4,"description":"序列化内容","media":[{"url":"https://example.org/video.mp4"}]}}).to_string();
+    let report = json!({"objects":[
+        {"platform":"wxchannels","content":serialized},
+        {"platform":"wxchannels","content":"invalid"},
+        {"platform":"other","content":serialized}
+    ]});
+    let response = send().body(report.to_string()).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let result: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(result["data"]["created_count"], 1);
+    assert_eq!(result["data"]["skipped_count"], 2);
+    let batch = timeout(Duration::from_secs(2), server.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let videos = batch.videos();
+    assert_eq!(videos.len(), 1);
+    assert_eq!(videos[0].title, "序列化内容");
+    assert_eq!(videos[0].author, "作者");
+    assert!(videos[0].available);
     server.stop().await;
     assert!(send().body("{}").send().await.is_err());
 }

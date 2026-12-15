@@ -141,7 +141,9 @@ async fn receive(req: Request<Incoming>, port: u16, tx: mpsc::Sender<Catalog>) -
     };
     let mut batch = Catalog::default();
     for item in objects {
-        if item["platform"] == "wxchannels" && item["content"].is_object() {
+        if item["platform"] == "wxchannels"
+            && matches!(item["content"], Value::Object(_) | Value::String(_))
+        {
             batch.parse(&item["content"]);
         }
     }
