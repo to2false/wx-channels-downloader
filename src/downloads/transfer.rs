@@ -231,16 +231,21 @@ impl Partial {
             return Err(Error::Invalid("下载文件不完整，请重试"));
         }
         let mut body = self.body;
-        if let Some(key) = entry.key {
+        if entry.video_id.is_some() {
             let file = body.as_file_mut();
-            let mut bytes = vec![0; task.downloaded.min(PREFIX as u64) as usize];
+            let limit = if entry.key.is_some() { PREFIX } else { 8 };
+            let mut bytes = vec![0; task.downloaded.min(limit as u64) as usize];
             file.read_exact(&mut bytes)?;
-            decode(&mut bytes, key);
+            if let Some(key) = entry.key {
+                decode(&mut bytes, key);
+            }
             if bytes.get(4..8) != Some(b"ftyp") {
                 return Err(Error::Invalid("视频格式或解码信息无效，请重新播放后再下载"));
             }
-            file.rewind()?;
-            file.write_all(&bytes)?;
+            if entry.key.is_some() {
+                file.rewind()?;
+                file.write_all(&bytes)?;
+            }
         }
         let mut name = filename(&task.name);
         if entry.video_id.is_some() && !name.to_lowercase().ends_with(".mp4") {

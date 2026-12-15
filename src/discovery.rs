@@ -66,9 +66,39 @@ fn media(value: &Value) -> Option<(Url, Option<u64>)> {
 #[derive(Default)]
 pub struct Catalog {
     items: Vec<Item>,
+    direct: Vec<Url>,
 }
 
 impl Catalog {
+    fn add_direct_media(&mut self) {
+        use sha2::{Digest, Sha256};
+        let mut known: HashSet<Url> = self
+            .items
+            .iter()
+            .filter_map(|item| item.media.as_ref().map(|(url, _)| url.clone()))
+            .collect();
+        for url in self.direct.drain(..) {
+            if self.items.len() >= MAX_ITEMS {
+                break;
+            }
+            if !known.insert(url.clone()) {
+                continue;
+            }
+            // Stable local identity without copying query parameters into task names.
+            let digest = format!("{:x}", Sha256::digest(url.as_str().as_bytes()));
+            self.items.push(Item {
+                video: Video {
+                    id: format!("media-{digest}"),
+                    title: format!("缓存视频 {}", &digest[..8]),
+                    author: String::new(),
+                    available: true,
+                    submitted: false,
+                },
+                media: Some((url, None)),
+            });
+        }
+    }
+
     fn parse(&mut self, node: &Value) {
         if self.items.len() >= MAX_ITEMS {
             return;

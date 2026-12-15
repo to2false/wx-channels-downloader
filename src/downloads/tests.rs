@@ -242,3 +242,30 @@ async fn wait_for(queue: &mut Queue, ready: impl Fn(&Task) -> bool) {
     }
     panic!("unexpected state {:?}", queue.page(Query::default()));
 }
+
+#[tokio::test]
+async fn successful_http_error_page_is_not_published_as_video() {
+    let home = tempfile::tempdir().unwrap();
+    let dest = home.path().join("Downloads");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let origin = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>")
+            .unwrap();
+    });
+    let mut queue = Queue::open(home.path(), dest.clone()).unwrap();
+    queue
+        .videos(vec![VideoSource {
+            id: "42".into(),
+            title: "sample".into(),
+            url: format!("http://{address}/expired"),
+            key: None,
+        }])
+        .unwrap();
+    wait_for(&mut queue, |task| task.status == Status::Failed).await;
+    origin.join().unwrap();
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
+}

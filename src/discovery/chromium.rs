@@ -12,19 +12,43 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-fn related(key: &[u8]) -> bool {
-    let Ok(key) = std::str::from_utf8(key) else {
-        return false;
-    };
-    let Some(start) = key.find("https://") else {
-        return false;
-    };
-    Url::parse(&key[start..]).is_ok_and(|url| {
-        matches!(
-            url.host_str(),
-            Some("channels.weixin.qq.com" | "liteapp.weixin.qq.com")
-        )
-    })
+enum Resource {
+    Details,
+    Media(Url),
+}
+
+fn resource(key: &[u8]) -> Option<Resource> {
+    let key = std::str::from_utf8(key).ok()?;
+    let url = Url::parse(&key[key.find("https://")?..]).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    match url.host_str()? {
+        "channels.weixin.qq.com" | "liteapp.weixin.qq.com" => Some(Resource::Details),
+        "finder.video.qq.com" | "wxapp.tc.qq.com" => Some(Resource::Media(url)),
+        _ => None,
+    }
+}
+
+impl Resource {
+    fn limit(&self) -> usize {
+        match self {
+            Self::Details => MAX_BODY + 1,
+            Self::Media(_) => 8,
+        }
+    }
+
+    fn ingest(self, bytes: &[u8], catalog: &mut Catalog) {
+        match self {
+            Self::Details if bytes.len() <= MAX_BODY => catalog.ingest(bytes),
+            Self::Media(url)
+                if bytes.get(4..8) == Some(b"ftyp") && catalog.direct.len() < MAX_ITEMS =>
+            {
+                catalog.direct.push(url)
+            }
+            _ => {}
+        }
+    }
 }
 
 fn regular(path: &Path) -> io::Result<File> {
@@ -47,12 +71,10 @@ fn simple(path: &Path, catalog: &mut Catalog) -> io::Result<()> {
     }
     let mut key = vec![0; len];
     input.read_exact(&mut key)?;
-    if related(&key) {
+    if let Some(resource) = resource(&key) {
         let mut body = Vec::new();
-        input.take(MAX_BODY as u64 + 1).read_to_end(&mut body)?;
-        if body.len() <= MAX_BODY {
-            catalog.ingest(&body)
-        }
+        input.take(resource.limit() as u64).read_to_end(&mut body)?;
+        resource.ingest(&body, catalog);
     }
     Ok(())
 }
@@ -104,10 +126,7 @@ impl Blocks<'_> {
     fn item(&mut self, entry: &[u8], catalog: &mut Catalog) -> io::Result<()> {
         let len = u32_at(entry, 32) as usize;
         let body_len = u32_at(entry, 44) as usize;
-        if u32_at(entry, 20) != 0
-            || !(1..=16384).contains(&len)
-            || !(1..=MAX_BODY).contains(&body_len)
-        {
+        if u32_at(entry, 20) != 0 || !(1..=16384).contains(&len) || body_len == 0 {
             return Ok(());
         }
         let long = u32_at(entry, 36);
@@ -119,8 +138,12 @@ impl Blocks<'_> {
         } else {
             self.read(long, len)?
         };
-        if related(&key) {
-            catalog.ingest(&self.read(u32_at(entry, 60), body_len)?)
+        if let Some(resource) = resource(&key) {
+            let size = body_len.min(resource.limit());
+            if size <= MAX_BODY {
+                let bytes = self.read(u32_at(entry, 60), size)?;
+                resource.ingest(&bytes, catalog)
+            }
         }
         Ok(())
     }
@@ -223,5 +246,6 @@ pub(super) fn scan(profiles: &Path) -> io::Result<Catalog> {
         }
         tolerate_stale(simple(&file, &mut catalog))?;
     }
+    catalog.add_direct_media();
     Ok(catalog)
 }

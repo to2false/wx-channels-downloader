@@ -92,3 +92,34 @@ fn probe_distinguishes_missing_denied_recovered_and_invalid_directory() {
     assert_eq!(probe(&profiles), CacheAccess::Readable);
     assert_eq!(fs::read_dir(profiles).unwrap().count(), 0);
 }
+
+#[test]
+fn direct_media_requires_an_mp4_header_and_does_not_expose_the_url() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("p/Cache/Cache_Data");
+    fs::create_dir_all(&dir).unwrap();
+    for (i, host, prefix) in [
+        (1, "finder.video.qq.com", b"\0\0\0\x10ftyp"),
+        (2, "finder.video.qq.com", b"notvideo"),
+        (3, "example.org", b"\0\0\0\x10ftyp"),
+    ] {
+        let mut entry = vec![0; 24];
+        entry[..8].copy_from_slice(&0xfcfb6d1ba7725c30u64.to_le_bytes());
+        entry[8] = 5;
+        let key = format!("1/0/https://{host}/movie/{i}?token=private");
+        entry[12] = key.len() as u8;
+        entry.extend(key.as_bytes());
+        entry.extend(prefix);
+        fs::write(dir.join(format!("{i:016x}_0")), entry).unwrap();
+    }
+    let catalog = scan(root.path()).unwrap();
+    let videos = catalog.videos();
+    assert_eq!(videos.len(), 1);
+    assert!(videos[0].available);
+    assert!(!format!("{videos:?}").contains("private"));
+    assert!(
+        catalog.sources(&[videos[0].id.clone()]).unwrap()[0]
+            .url
+            .contains("token=private")
+    );
+}
