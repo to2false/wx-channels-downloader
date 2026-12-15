@@ -1,4 +1,5 @@
 mod art;
+mod discovery;
 mod tasks;
 mod updates;
 
@@ -22,6 +23,7 @@ const GREEN: AdaptiveColor = AdaptiveColor::rgb(0x158558, 0x4ad19b);
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Tasks(Filter),
+    Discovery,
     Service,
     Log,
 }
@@ -34,6 +36,7 @@ struct Ui {
     dir: Stored<PathBuf>,
     port: u16,
     adding: Signal<bool>,
+    selected: Signal<Vec<String>>,
     draft: Signal<String>,
     alert: Signal<String>,
     confirm: Signal<Option<updates::Confirm>>,
@@ -45,6 +48,7 @@ impl Ui {
             cmd,
             Command::Create(_)
                 | Command::Apply(..)
+                | Command::DownloadVideos(_)
                 | Command::Start(_)
                 | Command::Stop
                 | Command::RestoreNetwork
@@ -66,6 +70,9 @@ impl Ui {
         self.confirm.set(None);
         self.screen.set(screen);
         self.adding.set(false);
+        if screen == Screen::Discovery {
+            self.dispatch(Command::Discover);
+        }
         if let Screen::Tasks(filter) = screen {
             self.dispatch(Command::Query(Query { filter, page: 1 }));
         }
@@ -139,6 +146,7 @@ pub fn window(
         dir: stored(dir),
         port,
         adding: signal(false),
+        selected: signal(Vec::new()),
         draft: signal(String::new()),
         alert: signal(String::new()),
         confirm: signal(None),
@@ -154,6 +162,17 @@ pub fn window(
                 ui.draft.set(String::new());
                 ui.adding.set(false);
                 ui.screen.set(Screen::Tasks(Filter::All));
+            }
+            if !ui.selected.with(Vec::is_empty) && ui.state.with(|s| s.discovery != next.discovery)
+            {
+                ui.selected.update(|ids| {
+                    ids.retain(|id| {
+                        next.discovery
+                            .videos
+                            .iter()
+                            .any(|v| v.id == *id && v.available && !v.submitted)
+                    })
+                });
             }
             ui.state.set(next);
         }
@@ -243,6 +262,7 @@ fn layout(ui: Ui) -> View {
                 }))
                 .child(dynamic(move || match ui.screen.get() {
                     Screen::Tasks(filter) => tasks::list(ui, filter),
+                    Screen::Discovery => discovery::list(ui),
                     Screen::Service => service(ui),
                     Screen::Log => log(ui),
                 })),
@@ -299,6 +319,11 @@ fn sidebar(ui: Ui) -> View {
             "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6m0 3v.2",
         ),
         (
+            Screen::Discovery,
+            "已发现视频",
+            "M3 4h18v16H3zM10 8l6 4-6 4Z",
+        ),
+        (
             Screen::Service,
             "服务管理",
             "M3 4h18v6H3zM3 14h18v6H3zM7 7h1M7 17h1",
@@ -344,6 +369,8 @@ fn sidebar(ui: Ui) -> View {
                     .text_size(px(12.))
                     .text_color(MUTED),
                 );
+            } else if screen == Screen::Discovery {
+                item=item.child(text(move ||ui.state.with(|s|s.discovery.videos.len().to_string())).text_size(px(12.)).text_color(ACCENT));
             } else if screen == Screen::Service && ui.state.with(|s| {
                 matches!((&s.engine.installed, &s.engine.latest), (Some(current), Some(latest)) if latest > current)
             }) {

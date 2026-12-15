@@ -127,8 +127,28 @@ pub enum ProxyState {
     Pending,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Video {
+    pub id: String,
+    pub title: String,
+    pub author: String,
+    pub from_wechat: bool,
+    pub submitted: bool,
+    pub available: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Discovery {
+    pub connected: bool,
+    pub videos: Vec<Video>,
+    pub warning: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum Command {
+    Discover,
+    ReadRecent,
+    DownloadVideos(Vec<String>),
     EnableProxy,
     RestoreNetwork,
     CheckUpdate,
@@ -147,6 +167,9 @@ pub enum Command {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    pub discovery: Discovery,
+    pub reading_recent: bool,
+    pub discovery_result: Option<String>,
     pub engine: EngineInfo,
     pub proxy: ProxyState,
     pub updating: Option<&'static str>,

@@ -1,4 +1,6 @@
+mod discovery;
 mod network;
+pub use discovery::Recent;
 pub mod updates;
 mod wire;
 pub use network::runtime_config;
@@ -43,6 +45,7 @@ pub enum Error {
 }
 
 pub struct GoEngine {
+    catalog: discovery::Catalog,
     port: u16,
     base: String,
     client: Client,
@@ -63,6 +66,7 @@ impl GoEngine {
             .timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
+            catalog: Default::default(),
             port,
             base: format!("http://127.0.0.1:{port}/api"),
             client,

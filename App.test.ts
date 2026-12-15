@@ -3,6 +3,10 @@ import { expect, open, test } from "nsh/test";
 test("下载列表和服务管理可以切换，打开服务页面不会启动代理", async () => {
   const app = await open(".", { platform: "macos", width: 980, height: 650 });
   expect(app.texts()).toContain("全部任务");
+  await app.press("已发现视频");
+  await app.waitFor("尚未连接下载引擎");
+  await app.press("管理下载服务");
+  await app.waitFor("本地引擎");
   await app.press("已暂停");
   expect(app.texts()).toContain("暂停的任务");
   await app.press("服务管理");

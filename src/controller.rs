@@ -100,6 +100,9 @@ pub async fn run(
         }
     }
     state.proxy = engine.proxy_state();
+    let mut recent = JoinSet::<Result<engine_go::Recent, Error>>::new();
+    let mut scan_timer = tokio::time::interval(Duration::from_secs(4));
+    scan_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut jobs = JoinSet::<Result<Update, Error>>::new();
     let mut check_timer = tokio::time::interval(Duration::from_secs(900));
     let mut last_attempt = None;
@@ -138,6 +141,22 @@ pub async fn run(
                 state.updating = None;
                 Command::Refresh
             }
+            Some(result) = recent.join_next() => {
+                state.reading_recent = false;
+                let message = match result {
+                    Ok(Ok(page)) => {
+                        if engine.add_recent(page) {
+                            "已合并微信最近播放，结果仅在本次连接中保留"
+                        } else {
+                            "微信最近播放中没有可显示的视频"
+                        }
+                    }
+                    _ => "读取最近播放失败，请在微信中重新打开视频号后重试",
+                };
+                state.discovery_result = Some(message.into());
+                Command::Discover
+            }
+            _ = scan_timer.tick(), if state.service.is_some() => Command::Discover,
             _ = tokio::time::sleep_until(next) => Command::Refresh,
             _ = engine.changed(), if state.service.is_some() => {
                 // Coalesce bursts of progress events to at most two list reads per second.
@@ -147,13 +166,50 @@ pub async fn run(
         };
         if !matches!(
             command,
-            Command::Refresh | Command::CheckUpdate | Command::Install(_) | Command::Import(_)
+            Command::Refresh
+                | Command::Discover
+                | Command::ReadRecent
+                | Command::CheckUpdate
+                | Command::Install(_)
+                | Command::Import(_)
         ) {
             state.notice = None;
             state.busy = true;
             output.send_replace(state.clone());
         }
         let result = match command {
+            Command::Discover => {
+                if state.service.is_some() {
+                    match engine.discover().await {
+                        Ok(scan) => state.discovery = scan,
+                        Err(_) => {
+                            state.discovery.warning =
+                                Some("读取本地浏览记录失败，请确认引擎版本并刷新。".into())
+                        }
+                    }
+                    if *output.borrow() != state {
+                        output.send_replace(state.clone());
+                    }
+                }
+                continue;
+            }
+            Command::ReadRecent => {
+                if state.discovery.connected && recent.is_empty() {
+                    state.discovery_result = None;
+                    state.reading_recent = true;
+                    recent.spawn(engine.recent_request());
+                    output.send_replace(state.clone());
+                }
+                continue;
+            }
+            Command::DownloadVideos(ids) => {
+                state.discovery_result = None;
+                engine.download_videos(&ids).await.map(|summary| {
+                    record(&mut state, summary.clone());
+                    state.discovery_result = Some(summary);
+                    scan_timer.reset_immediately();
+                })
+            }
             Command::Refresh => Ok(()),
             Command::CheckUpdate | Command::Install(_) | Command::Import(_) if !jobs.is_empty() => {
                 continue;
@@ -256,7 +312,17 @@ pub async fn run(
                 break;
             }
         }
+        let was_connected = state.service.is_some();
         refresh(&mut engine, &mut state).await;
+        if state.service.is_none() {
+            recent.shutdown().await;
+            engine.clear_discovery();
+            state.discovery = Default::default();
+            state.discovery_result = None;
+            state.reading_recent = false;
+        } else if !was_connected {
+            scan_timer.reset_immediately();
+        }
         if state.query.page > 1 && state.page.tasks.is_empty() {
             state.query.page = state.page.total.div_ceil(PAGE_SIZE).max(1);
             refresh(&mut engine, &mut state).await;

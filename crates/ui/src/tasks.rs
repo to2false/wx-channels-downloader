@@ -242,7 +242,7 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                             } else if !online() {
                                 "启动本地引擎，或连接已在运行的下载服务。"
                             } else if filter == Filter::All {
-                                "在微信中点击视频下载按钮，任务会出现在这里。"
+                                "前往「已发现视频」选择下载，或新建直链任务。"
                             } else {
                                 "此分类目前没有下载任务。"
                             }
@@ -251,6 +251,14 @@ pub(super) fn list(ui: Ui, filter: Filter) -> View {
                         .text_size(px(14.))
                         .text_color(MUTED),
                     )
+                    .child(when(
+                        move || online() && filter == Filter::All,
+                        move || {
+                            view().pt_2().child(button("查看已发现视频", true, move || {
+                                ui.go(Screen::Discovery)
+                            }))
+                        },
+                    ))
                     .child(when(
                         move || !online(),
                         move || {

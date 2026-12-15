@@ -110,6 +110,47 @@ download:
     owner.start(StartMode::Configured).await.unwrap();
     assert!(!owner.status().await.unwrap().proxy);
     assert_eq!(owner.tasks(completed).await.unwrap().total, 1);
+    // The optional playback import uses the engine’s real /ws/channels bridge.
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    assert!(!owner.discover().await.unwrap().connected);
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws/channels"))
+        .await
+        .unwrap();
+    assert!(owner.discover().await.unwrap().connected);
+    let page = async {
+        let request: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(request["data"]["key"], "key:channels:play_history");
+        let video = json!({"id":"777","contact":{"nickname":"测试作者"},"objectDesc":{"mediaType":4,"description":"散步","media":[{"url":format!("http://127.0.0.1:{port}/api/status?video=1")}] }});
+        let response = json!({"id":request["data"]["id"],"data":{"errCode":0,"data":{"objects":[video,video,{"id":"778","objectDesc":{"mediaType":2}}]}}});
+        ws.send(Message::Text(response.to_string().into()))
+            .await
+            .unwrap();
+    };
+    let (recent, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(owner.recent_request(), page)
+    })
+    .await
+    .unwrap();
+    // A partial local visit should not hide the complete video from playback history.
+    let response:Value=reqwest::Client::builder().no_proxy().build().unwrap()
+        .post(format!("http://127.0.0.1:{port}/api/browse_history/create"))
+        .json(&json!({"objects":[{"platform":"wxchannels","content":{
+            "id":"777","contact":{"username":"fixture"},"objectDesc":{"mediaType":4,"description":"散步"}
+        }}]})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(response["data"]["created_count"], 1);
+    assert!(!owner.discover().await.unwrap().videos[0].available);
+    owner.add_recent(recent.unwrap());
+    let scan = owner.discover().await.unwrap();
+    assert_eq!(scan.videos.len(), 1);
+    assert_eq!(scan.videos[0].title, "散步");
+    assert!(scan.videos[0].available);
+    assert!(scan.videos[0].from_wechat);
+    assert!(owner.download_videos(&["unknown".into()]).await.is_err());
+    assert_eq!(owner.tasks(Query::default()).await.unwrap().total, 2);
+    ws.close(None).await.unwrap();
     owner.stop().await.unwrap();
 }
 
