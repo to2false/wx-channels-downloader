@@ -1,8 +1,9 @@
 use crate::CertificateAuthority;
-use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
+use flate2::read::{GzDecoder, ZlibDecoder};
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     client::conn::http1 as client_http1,
     header,
     server::conn::http1,
@@ -14,7 +15,7 @@ use hyper_util::{
 };
 use std::{
     convert::Infallible,
-    io,
+    io::{self, Read as _},
     net::Ipv4Addr,
     pin::Pin,
     sync::Arc,
@@ -113,6 +114,7 @@ impl Forwarder {
 }
 
 fn channels_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
     [
         "channels.weixin.qq.com",
         "liteapp.weixin.qq.com",
@@ -120,10 +122,16 @@ fn channels_host(host: &str) -> bool {
         "wxapp.tc.qq.com",
     ]
     .iter()
-    .any(|domain| host.trim_end_matches('.').eq_ignore_ascii_case(domain))
+    .any(|domain| {
+        host.eq_ignore_ascii_case(domain)
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+    })
 }
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
 
 enum Tunnel {
     Opaque(TcpStream),
@@ -271,6 +279,9 @@ async fn intercept(
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    if let Some(signal) = &signal {
+        let _ = signal.try_send(Activity::Tunnel);
+    }
     let sender = Arc::new(Mutex::new(sender));
     let service = service_fn(move |request| {
         let sender = sender.clone();
@@ -331,43 +342,126 @@ async fn mitm_relay(
             .boxed_unsync()
         });
     }
-    if is_json_response(&response) {
-        let (parts, body) = response.into_parts();
-        let Ok(Ok(collected)) = timeout(Duration::from_secs(30), body.collect()).await else {
-            return empty(StatusCode::BAD_GATEWAY);
-        };
-        let body = collected.to_bytes();
-        if body.len() <= 4 * 1024 * 1024 {
-            if let Some(signal) = signal {
-                let _ = signal.try_send(Activity::Wechat {
+    if may_contain_json(&response)
+        && response.body().size_hint().lower() <= MAX_JSON_BODY as u64
+        && let Some(signal) = signal
+    {
+        let encoding = response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(encoding.as_str(), "" | "identity" | "gzip" | "deflate") {
+            return response.map(|inner| {
+                JsonBody {
+                    inner,
+                    encoding,
+                    signal,
                     path,
-                    body: body.to_vec(),
-                });
-            }
+                    buffer: Some(Vec::new()),
+                }
+                .boxed_unsync()
+            });
         }
-        return Response::from_parts(
-            parts,
-            Full::new(body)
-                .map_err(|never| match never {})
-                .boxed_unsync(),
-        );
     }
     response.map(|body| body.boxed_unsync())
 }
 
-fn is_json_response<B>(response: &Response<B>) -> bool {
-    response
+// Forward each frame immediately. Only the optional copy used for discovery is bounded.
+struct JsonBody {
+    inner: Incoming,
+    encoding: String,
+    signal: mpsc::Sender<Activity>,
+    path: String,
+    buffer: Option<Vec<u8>>,
+}
+
+impl HttpBody for JsonBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let this = self.get_mut();
+        let frame = std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx));
+        match &frame {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref()
+                    && let Some(buffer) = &mut this.buffer
+                {
+                    if data.len() > MAX_JSON_BODY - buffer.len() {
+                        this.buffer = None;
+                    } else {
+                        buffer.extend_from_slice(data);
+                    }
+                }
+            }
+            Some(Err(_)) => this.buffer = None,
+            None => {}
+        }
+        // Hyper may stop polling at the last data frame of a fixed-length response.
+        if (frame.is_none() || this.inner.is_end_stream())
+            && let Some(bytes) = this.buffer.take()
+            && let Some(body) = decoded_json_body(&this.encoding, bytes)
+            && matches!(
+                body.iter().find(|b| !b.is_ascii_whitespace()),
+                Some(b'{') | Some(b'[')
+            )
+        {
+            let _ = this.signal.try_send(Activity::Wechat {
+                path: std::mem::take(&mut this.path),
+                body,
+            });
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn decoded_json_body(encoding: &str, body: Vec<u8>) -> Option<Vec<u8>> {
+    let decoder: Box<dyn std::io::Read> = match encoding {
+        "" | "identity" => return Some(body),
+        "gzip" => Box::new(GzDecoder::new(body.as_slice())),
+        "deflate" => Box::new(ZlibDecoder::new(body.as_slice())),
+        _ => return None,
+    };
+    let mut decoded = Vec::new();
+    decoder
+        .take(MAX_JSON_BODY as u64 + 1)
+        .read_to_end(&mut decoded)
+        .ok()?;
+    (decoded.len() <= MAX_JSON_BODY).then_some(decoded)
+}
+
+fn may_contain_json<B>(response: &Response<B>) -> bool {
+    let Some(value) = response
         .headers()
         .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .eq_ignore_ascii_case("application/json")
-        })
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/json" | "text/json" | "text/plain"
+    ) || mime.ends_with("+json")
 }
 
 async fn relay(
@@ -423,9 +517,6 @@ async fn relay(
         };
         if tunnel_tx.try_send(tunnel).is_err() {
             return empty(StatusCode::BAD_GATEWAY);
-        }
-        if related && let Some(signal) = signal {
-            let _ = signal.try_send(Activity::Tunnel);
         }
         return empty(StatusCode::OK);
     }
@@ -578,8 +669,118 @@ impl Mp4Probe {
 #[test]
 fn only_known_video_hosts_trigger_refresh() {
     assert!(channels_host("Finder.Video.QQ.com."));
+    assert!(channels_host("media.finder.video.qq.com"));
     assert!(!channels_host("finder.video.qq.com.example.org"));
     assert!(!channels_host("example.org"));
+}
+
+#[cfg(test)]
+#[test]
+fn json_mime_types_include_vendor_json() {
+    let response = Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            "application/problem+json; charset=utf-8",
+        )
+        .body(())
+        .unwrap();
+    assert!(may_contain_json(&response));
+}
+
+#[tokio::test]
+async fn chunked_json_forwards_before_eof_and_stops_collecting_at_limit() {
+    use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+    for size in [MAX_JSON_BODY, MAX_JSON_BODY + 1] {
+        let (client, origin) = duplex(16384);
+        let (mut sender, connection) = client_http1::handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(connection);
+        let (send_tail, wait) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            let mut stream = BufReader::new(origin);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let stream = stream.get_mut();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n")
+                .await
+                .unwrap();
+            wait.await.unwrap();
+            stream
+                .write_all(format!("{:x}\r\n", size - 1).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&vec![b' '; size - 2]).await.unwrap();
+            stream.write_all(b"]\r\n0\r\n\r\n").await.unwrap();
+        });
+        let response = sender
+            .send_request(Request::new(Empty::<Bytes>::new()))
+            .await
+            .unwrap();
+        let (signal, mut events) = mpsc::channel(1);
+        let mut body = JsonBody {
+            inner: response.into_body(),
+            encoding: String::new(),
+            signal,
+            path: "/".into(),
+            buffer: Some(Vec::new()),
+        };
+        let first = timeout(Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.data_ref().unwrap().as_ref(), b"[");
+        assert!(events.try_recv().is_err());
+        send_tail.send(()).unwrap();
+        let tail = body.collect().await.unwrap().to_bytes();
+        writer.await.unwrap();
+        assert_eq!(tail.len(), size - 1);
+        assert_eq!(tail.last(), Some(&b']'));
+        if size == MAX_JSON_BODY {
+            let Activity::Wechat { body, .. } = events.try_recv().unwrap() else {
+                panic!("expected JSON")
+            };
+            assert_eq!(&body[1..], tail.as_ref());
+        }
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[test]
+fn gzip_json_body_is_decoded_with_a_size_limit() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    for size in [MAX_JSON_BODY, MAX_JSON_BODY + 1] {
+        let raw = format!("{{\"data\":\"{}\"}}", "x".repeat(size - 11));
+        assert_eq!(raw.len(), size);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let decoded = decoded_json_body("gzip", compressed);
+        assert_eq!(
+            decoded.as_deref(),
+            (size == MAX_JSON_BODY).then_some(raw.as_bytes())
+        );
+    }
+}
+
+#[test]
+fn http_deflate_uses_zlib_framing() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(br#"{"data":[]}"#).unwrap();
+    assert_eq!(
+        decoded_json_body("deflate", encoder.finish().unwrap()),
+        Some(br#"{"data":[]}"#.to_vec())
+    );
 }
 
 #[cfg(test)]
